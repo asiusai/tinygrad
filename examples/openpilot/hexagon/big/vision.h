@@ -3,10 +3,6 @@
 #include "matrix.h"
 #include "vector.h"
 enum { KB = 8, RING_B = 4 };  // vectors per KB. RING_B: output tiles of the second matrix that wait for their residual
-typedef struct {
-  int spare[32];
-  GeluTile gelu[];
-} BlockParams;  // then NormParams and the filters
 static const uint8_t *cursor;  // parameters in execution order
 static const void *take(int bytes) {
   const void *p = cursor;
@@ -30,15 +26,16 @@ static void mark(void) {
 
 // ***** tasks *****
 static void gelu_task(const Job *j, int w, int i) {  // `per` hidden tiles
-  const BlockParams *p = j->p;
+  const GeluTile *p = j->p;
   (void)w;
-  for (int n = i * j->per; n < (i + 1) * j->per && n < j->hidden; n++) gelu_tile(j->h + n * 16, j->hidden * 16, j->sites, &p->gelu[n], gelu_lines);
+  if ((i + 3) * j->per <= j->hidden) fetch(p + (i + 2) * j->per, j->per * sizeof(GeluTile));
+  for (int n = i * j->per; n < (i + 1) * j->per; n++) gelu_tile(j->h + n * 16, j->hidden * 16, j->sites, p + n, gelu_lines);
 }
 static void gelu2_task(const Job *j, int w, int i) {  // q: the second pass
-  const BlockParams *p = j->p;
+  const GeluTile *p = j->p;
   (void)w;
   for (int n = i * j->per; n < (i + 1) * j->per; n++) {
-    gelu_tile2(j->h + n * 16, j->hidden * 16, j->sites, &p->gelu[n], gelu_lines, (const V *)j->q + n % LOWS * j->sites * 16);
+    gelu_tile2(j->h + n * 16, j->hidden * 16, j->sites, p + n, gelu_lines, (const V *)j->q + n % LOWS * j->sites * 16);
     STORE(low_busy[n % LOWS], 0);
   }
 }
@@ -223,8 +220,8 @@ static void downsample(int stage) {  // to this stage
 }
 
 // ***** blocks *****
-static const BlockParams *block_params(int nc, const NormParams **norm, const V **filters) {
-  const BlockParams *p = take(128 + 4 * nc * sizeof(GeluTile));
+static const GeluTile *block_params(int nc, const NormParams **norm, const V **filters) {
+  const GeluTile *p = take(4 * nc * sizeof(GeluTile));
   *norm = take(128 + 2 * nc * 128);
   *filters = take(nc * FILTER * 128);
   return p;
@@ -244,7 +241,7 @@ static void plan(int nc, int x_sites, int z_sites, int h_sites) {  // VTCM for a
 static void banded_stage(int s, int first) {
   const int nc = 8 << s, height = 32 >> s, width = 64 >> s, bands = s ? 4 : 16, rows = height / bands, reach = s ? 1 : 2, ahead = s ? 3 : 4, hidden = 4 * nc,
             all = 3 * bands, two = !s;
-  const BlockParams *p[3];
+  const GeluTile *p[3];
   const NormParams *n[3];
   const V *f[3];
   int filtered[64], ready[64], summed[64], last = -1;
@@ -294,7 +291,7 @@ static void banded_stage(int s, int first) {
 static int stage(int s, int step) {  // returns the number of steps, or -1 at the tap
   const int nc = 8 << s, hidden = 4 * nc, height = 32 >> s, width = 64 >> s, sites = height * width / 32;
   static const int count[4] = {3, 3, 27, 3};
-  const BlockParams *p;
+  const GeluTile *p;
   const NormParams *n, *nn;
   const V *f;
   const uint8_t *here = cursor;

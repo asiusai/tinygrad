@@ -7,7 +7,7 @@ import torch
 import torch.nn.functional as F
 from images import files, mixed_controls, sequences
 from model import SLICES, Big
-from sim import gelu, gelu_tanh_h, matrix, mul15, norm, root, sat, split, up, wide
+from sim import double, gelu, gelu_tanh_h, mul15, norm, root, sat, split, statistic_weights, up, wide
 from vision import Moments
 
 MARGIN = 1.4
@@ -82,7 +82,7 @@ class Mlp:
 
 
 class PolicyBuilder:
-  def __init__(self, big, pz=0.5, log=print):
+  def __init__(self, big, pz=0.8, log=print):
     self.m, self.pz, self.log, self.L = big, pz, log, {}
 
   def steps(self, peak):
@@ -92,19 +92,19 @@ class PolicyBuilder:
   def norm(self, name, X, step):
     mu, sd = X.mean(-1, keepdim=True), (X.var(-1, unbiased=False, keepdim=True) + 1e-5).sqrt()
     peak = ((X - mu) / sd).abs().flatten(0, -2).amax(0)
-    return norm(step, (peak / step).max() * MARGIN / 32767, 1.5 / sd.min(), 1.5 * (mu / sd).abs().max())
+    return norm(step, (peak / step).max() * MARGIN / 32767, 1.5 / sd.min(), (mu / sd).max(), (-mu / sd).max())
 
   def matrix(self, name, d, K, bias, step_out, target):
     M = Moments()
     [M.add(b) for b in d.split(64)]
     M.done()
     step_out = torch.as_tensor(step_out, device=K.device).float().expand(len(K))
-    L = matrix(K, bias, step_out, M.H, M.mean)
+    L = double(K, bias, step_out, M.mean, 0.0, M.H)
     run = lambda: torch.cat([L.run(b) for b in d.split(64)])
     t = target / L.step
     ok = t > -32767
     e = ((run() - t) * ok).flatten(0, -2).sum(0).double() / ok.flatten(0, -2).sum(0).clamp(min=1)
-    L.b = L.b - torch.round(e / (L.S.double() * 256))
+    L.bl = L.bl - torch.round(e / L.S.double())
     y = run()
     self.err = 100 * (((y - t) * ok * L.step).norm() / target.norm()).item()
     return L, y
@@ -124,16 +124,15 @@ class PolicyBuilder:
     order = top.argsort(descending=True)
     tile = top[order].reshape(-1, 32).amax(1)
     p = torch.floor(torch.log2(32767 / (tile * MARGIN))).clamp(8, 13).repeat_interleave(32)
-    po = (p + 1).clamp(max=11)
     W = W[order]
     B = B[order] if torch.is_tensor(B) else torch.zeros(len(W), device=m.d)
-    r.fc, h = self.matrix(name + '.c_fc', N, W * g * t, B + W @ beta, 2.0**-p, H[..., order])
+    r.fc, h = self.matrix(name + '.c_fc', N, W * g * t, B + r.norm.bias(W, g, beta), 2.0**-p, H[..., order])
     e1 = self.err
-    r.gelu = gelu(p, po, gelu_tanh_h)
+    r.gelu = gelu(p, (2.0**-p).clamp(min=2.0**-11), gelu_tanh_h)
     G = r.gelu.run(h)
     W, B = w[name + '.c_proj.weight'][:, order], w.get(name + '.c_proj.bias', torch.zeros(512, device=m.d))
     T = m.product(F.gelu(H[..., order], approximate='tanh'), W, B)
-    K = W * 2.0**-po
+    K = W * r.gelu.step
     r.proj, y = self.matrix(name + '.c_proj', G, K, B - K @ r.gelu.zero, step, T)
     self.L[name] = r
     X = X + T
@@ -169,9 +168,7 @@ class PolicyBuilder:
       out = c / sd[..., None] * ga + bn
       unit = out.abs().max() * MARGIN / 32767  # value per code after the norm
       f = QK()
-      top = st.max()
-      f.f = torch.round(st / top * 4096)
-      u = 8 * top
+      f.f, u = statistic_weights(st)
       f.eps = (1e-5 / u**2).float()
       gain = kappa / unit / u
       f.unit = unit
@@ -183,7 +180,7 @@ class PolicyBuilder:
     V = m.product(Y, W[1024:], B[1024:])
     steps[1024:] = V.abs().flatten(0, 1).amax(0).clamp(min=1e-4) * MARGIN / 32767
     full = m.product(Y, W, B)
-    a.attn, y = self.matrix(name + '.c_attn', N, W * g * t, B + W @ beta, steps, full)
+    a.attn, y = self.matrix(name + '.c_attn', N, W * g * t, B + a.norm.bias(W, g, beta), steps, full)
     e1 = self.err
     # scores: choose the unit of the queries so that the scale is exact
     Q, Kf = (

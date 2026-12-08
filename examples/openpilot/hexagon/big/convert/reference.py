@@ -41,7 +41,7 @@ def main(source, path):
 
   m = IntPolicy('weights.pt', 'cpu').use(P)
   for k, v in load('heads.pt').items():
-    m.w[k + '.weight'], m.w[k + '.bias'] = v['q'] * v['r'][:, None], m.w.get(k + '.bias', 0) + v['bias']
+    m.w[k + '.weight'], m.w[k + '.bias'] = v['q'] * v['r'][:, None] / v['s'], m.w.get(k + '.bias', 0) + v['bias']
   c = controls(1, 'cpu')
   d = torch.round(run(L, x, 'cpu', tap) / P['feature_step'])[0]
   states = []

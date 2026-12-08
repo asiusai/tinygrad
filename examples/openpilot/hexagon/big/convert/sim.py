@@ -87,12 +87,13 @@ def double(K, bias, step_out, mean, zero_out, H):
   bias = bias + ((K - q / 256 * r[:, None]) @ mean)
   m.S, m.step = S.float(), step_out
   m.e, m.m = split(S)
-  # The high pass cannot go below 0: results below the center are lost. The low pass needs room for its mean and ten standard deviations.
-  room = ((m.lo @ mean).abs() + 10 * ((m.lo @ H) * m.lo).sum(1).clamp(min=0).sqrt()).double() * S / 256 + 16
+  # The high pass cannot go below 0: results below the center are lost. The low pass has its mean at the center, and room for ten standard deviations.
+  room = (10 * ((m.lo @ H) * m.lo).sum(1).clamp(min=0).sqrt()).double() * S / 256 + 16
   center = torch.minimum(room.clamp(max=8192.0), S * 2.0**29)
-  m.bh = torch.round((bias.double() / step_out + 32768 + zero_out - center) / (S * 256))
-  rest = bias.double() / step_out + 32768 + zero_out - m.bh * S * 256
-  m.bl = torch.round((rest + 1.0) / S + 0.5)
+  total = bias.double() / step_out + 32768 + zero_out
+  constant = (m.lo.double() @ mean.double()) * S / 256  # of the low pass. The high pass takes it
+  m.bh = torch.round((total - center + constant) / (S * 256))
+  m.bl = torch.round((total - m.bh * S * 256 + 1.0) / S + 0.5)
   return m
 
 
@@ -109,6 +110,18 @@ class Matrix:
     return (y.clamp(0, 65535) - 32768).float().reshape(*shape, -1)
 
 
+SCALES = (1.0, 0.92, 0.84, 0.76, 0.68, 0.6)
+
+
+def rounded(K, H, tries, damp=1e-3):
+  """8-bit weights and the scale of each row. Some rows have a few large weights: a smaller scale cuts them off, but rounds the others better.
+  The rows are independent: try all scales together."""
+  Q = gptq(K.repeat(len(tries), 1), H, torch.cat(tries), damp=damp).reshape(len(tries), *K.shape)
+  best = torch.stack([(((K - q * r[:, None]) @ H) * (K - q * r[:, None])).sum(1) for q, r in zip(Q, tries)]).argmin(0)
+  rows = torch.arange(len(K), device=K.device)
+  return Q[best, rows], torch.stack(tries)[best, rows]
+
+
 def matrix(K, bias, step_out, H, mean, bits16=False, zero_out=0.0):
   """K: value per input code. bias: value. step_out: value per output code. H, mean: covariance and mean of the input codes. zero_out: signed output code of the value 0."""
   m = Matrix()
@@ -122,7 +135,8 @@ def matrix(K, bias, step_out, H, mean, bits16=False, zero_out=0.0):
     m.q = torch.cat([hi, (q - 256 * hi).clamp(-128, 127)], 1)
     eff = q / 256
   else:
-    m.q = eff = gptq(K, H, r)
+    m.q, r = rounded(K, H, [(up(S * c).clamp(min=2.0**-22) * step_out).float() for c in SCALES])
+    S, eff = (r.double() / step_out), m.q
   bias = bias + ((K - eff * r[:, None]) @ mean)
   m.S, m.step = S.float(), step_out
   m.e, m.m = split(S)
@@ -175,8 +189,15 @@ def root(x):
   return y
 
 
+def statistic_weights(step):
+  """Weights of the channels in the sums of a norm, and the value of one unit. They are as large as the 32-bit sum of squares allows, also when all codes are at their limit."""
+  f = step / step.max()
+  size = min(32767.0, (2.0**31 * 0.98 / f.pow(2).sum().item()) ** 0.5)
+  return torch.round(f * size), 32768 * step.max() / size
+
+
 class Norm:
-  """out = (d * G + M * I) >> R per site, with G and M from the statistics of the site. The output code is (x - mean) / sd / (tau * step)."""
+  """out = (d * G + M * I) >> R per site, with G and M from the statistics of the site. The output code is ((x - mean) / sd + center) / (tau * step)."""
 
   def gains(self, d):
     r = mul15(d, self.f)
@@ -184,31 +205,30 @@ class Norm:
     mean, var = wide(r).sum(-1).float() * inv, (wide(r) * wide(r)).sum(-1).float() * inv
     var = var - mean * mean
     y = root(var + self.eps)
-    return torch.round(y * self.kg).clamp(-32767, 32767), torch.round(-(mean * y) * self.km).clamp(-32767, 32767)
+    return torch.round(y * self.kg).clamp(-32767, 32767), torch.round((self.center - mean * y) * self.km).clamp(-32767, 32767)
 
   def run(self, d):
     G, M = self.gains(d)
     return sat(torch.floor((wide(d) * G[..., None] + wide(M)[..., None] * self.I + 2.0 ** (self.R - 1)) / 2.0**self.R)).float()
 
+  def bias(self, W, g, beta):
+    """What the next matrix W must add for the weights and biases of this norm"""
+    return W @ (beta - g * self.center)
 
-def norm(step, tau, inv, off):
-  """inv: largest 1 / sd of a site. off: largest |mean| / sd"""
+
+def norm(step, tau, inv, high, low):
+  """inv: largest 1 / sd of a site. high, low: largest mean / sd and -mean / sd"""
   m = Norm()
-  top, low = step.max(), step.min()
-  m.step = step
-  m.tau = tau
+  m.step, m.tau = step, tau
   m.R = R = min(15, math.floor(math.log2(32767 / ((inv / tau).item() * 1.25))))
-  span = 32767.0  # largest I. Give M as many bits as possible, but keep 10 bits for I.
-  while span > 1024 and 2.0**R * (off / (tau * low)).item() / (span / 2) * 1.25 < 32767:
-    span = (span + 1) / 2 - 1 if span == 32767.0 else span / 2
-  if 2.0**R * (off / (tau * low)).item() / span * 1.25 >= 32767:
-    raise ValueError('The mean of a norm does not fit')
-  m.f = torch.round(step / top * 4096)
-  u = 8 * top
+  m.center = ((high - low) / 2).float()  # the next matrix removes it
+  reach = 2.0**R * ((high + low) / 2 * 1.5 + 0.005).item() / (tau * step.min()).item()  # the largest product M * I. Both get the same number of bits
+  span = min(32767.0, max(math.sqrt(reach), reach / 32767))
+  m.I = torch.round(step.min() / step * span)
+  m.f, u = statistic_weights(step)
   m.eps = (1e-5 / u**2).float()
-  m.I = torch.round(low / step * span)
   m.kg = (2.0**R / (tau * u)).float()
-  m.km = (2.0**R / (tau * low) / span).float()
+  m.km = (2.0**R / (tau * step.min()) / span).float()
   return m
 
 
@@ -230,7 +250,7 @@ def gelu_table(h):
 
 
 class Gelu:
-  """Input 2^-p, output 2^-po per code, for each channel (the same in a tile of 32). gelu(x) = max(x, 0) - h(|x|). Signed output code of 0: zero."""
+  """Input 2^-p per code, the same in a tile of 32 channels. Output `step` per code for each channel. gelu(x) = max(x, 0) - h(|x|). Signed output code of 0: zero."""
 
   def run(self, d):
     a = torch.minimum(d.abs(), self.limit) * 2.0**self.shift
@@ -238,21 +258,45 @@ class Gelu:
     f = (a - 512 * i) * 64
     T = self.table
     v = T[0][i.long()] + mul15(T[1][i.long()], f).float()
-    pos = d.clamp(min=0)
-    up_ = self.po - self.p
-    pos = torch.where(up_ >= 0, pos * 2.0**up_, torch.floor((pos * 2.0 ** (16 + up_) + 32768) / 65536))
-    return (pos + self.zero + 32768 - mul15(v, self.size)).clamp(0, 65535) - 32768
+    return (mul15(d.clamp(min=0) - mul15(v, self.size), self.scale) + self.zero).float()
 
 
-def gelu(p, po, h=GELU_H):
+def gelu(p, step, h=GELU_H):
+  """step: wanted value per output code, at least 2^-p"""
   m = Gelu()
-  m.p, m.po = p, po
-  m.shift = 13 - p
+  m.p, m.shift = p, 13 - p
   m.limit = torch.floor(32767 / 2.0**m.shift)
   m.table = gelu_table(h).to(p.device)
-  m.size = 2.0 ** (15 - 17 + po)
-  m.zero = torch.ceil(0.1701 * 2.0**po) + 1 - 32768
+  m.size = 2.0 ** (p - 2)  # the table has 2^-17 per code
+  m.scale = torch.round(2.0**-p / step * 32768).clamp(1, 32767)
+  m.step = 2.0**-p * 32768 / m.scale
+  m.zero = torch.ceil(0.1701 / m.step) + 1 - 32768
   return m
+
+
+def best_steps(A, e, low, high, start, noise=0.0, rounds=400):
+  """Steps of the inputs of a matrix with 8-bit weights, so that its output error is small. A: size of the weights. e: variance of the inputs.
+  The largest weight of a row, in steps, gives the rounding of all its weights: sum_i max_j (A_ij s_j)^2 * sum_j e_j / s_j^2. noise: weight of the rounding of the inputs"""
+  exact = lambda s: ((A * s).amax(1).pow(2).mean() * (e / s**2).sum() + noise * (A * s).pow(2).sum(1).mean()).item()
+  with torch.enable_grad():
+    u = start.clamp(min=low, max=high).log().requires_grad_()
+    best, keep = exact(u.detach().exp()), u.detach().clone()
+    opt = torch.optim.Adam([u], lr=0.03)
+    for i in range(rounds):
+      s = u.exp()
+      B = A * s
+      top = B.detach().amax(1)
+      smooth = (B / top[:, None]).pow(24).sum(1).pow(1 / 24) * top
+      loss = (smooth.pow(2).mean() * (e / s**2).sum() + noise * B.pow(2).sum(1).mean()).log()
+      opt.zero_grad()
+      loss.backward()
+      opt.param_groups[0]['lr'] = 0.03 * (1 - i / rounds) + 0.001
+      opt.step()
+      with torch.no_grad():
+        u.copy_(torch.minimum(torch.maximum(u, low.log()), high.log()))
+        if (now := exact(u.exp())) < best:
+          best, keep = now, u.detach().clone()
+  return keep.exp()
 
 
 # ***** vision network *****

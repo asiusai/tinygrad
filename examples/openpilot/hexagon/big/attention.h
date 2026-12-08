@@ -23,10 +23,19 @@ static const V *exp_lines;
 static V *exp_table;  // 2^-f as a polynomial: 4 coefficients
 static V diagonal[16];  // the keys that a query may see in its own frame
 static struct {
-  V *x, *n, *q, *k, *v, *kw, *vw, *p[2], *qe[2], *b, *h;
+  V *x, *n, *q, *k, *v, *kw, *vw, *p[2], *qe[2], *b, *h, *low;
   uint32_t *bias, *plain;
 } A;  // VTCM
 static V *summary;
+// The weights have 16 bits: the matrix engine makes the high and the low part of the results in two passes. Add them.
+static void join_task(const Job *j, int w, int c) {
+  const V *l = (const V *)j->q + c % LOWS * j->sites * 16;
+  V *x = j->x + c * 16;
+  (void)w;
+  for (int t = 0; t < j->sites; t++, l += 16, x += CT * 16)
+    for (int i = 0; i < 16; i++) x[i] = Q6_Vuh_vadd_VuhVuh_sat(x[i], l[i]);
+  STORE(low_busy[c % LOWS], 0);
+}
 static void policy_plan(void) {
   V *m = M.base;
   A.x = m;
@@ -34,6 +43,7 @@ static void policy_plan(void) {
   A.q = m + 576 * KB;
   A.k = A.vw = m + 864 * KB;
   A.v = m + 1184 * KB;  // A.k and A.v are the raw keys and values
+  A.low = m + 1472 * KB;
   A.p[0] = m + 1184 * KB;
   A.p[1] = A.p[0] + 180 * KB;
   A.qe[0] = A.p[1] + 180 * KB;
@@ -71,6 +81,7 @@ static void newest_plan(void) {
     sets[i].bias = sets[i].kw + KEYS;
     sets[i].vw = sets[i].bias + WORDS;
   }
+  A.low = m + 160 * KB;
   A.plain = (uint32_t *)(m + 1496 * KB);
   exp_table = (V *)(A.plain + 64);
   summary = m + 1500 * KB;
@@ -306,6 +317,21 @@ static void keep_task(const Job *j, int w, int i) {  // one head
 static void load_set(int layer) {  // layer: side * 4 + layer
   if (layer < 8) transfer(&sets[layer % 2].d, known + layer * KEEP, sets[layer % 2].kw, KEEP * 128);
 }
+// 16 output tiles for each frame. Returns the group that adds the two passes.
+static int token_product(const V *in, V *out, int frames) {
+  Job j = {.x = out, .q = A.low, .sites = frames};
+  const int joined = post(join_task, &j, CT, 1, tiles_done + 1, 1, -1);
+  const Place p = {.in = (const uint8_t *)in,
+                   .in_stride = CT * 2048,
+                   .out = (uint8_t *)out,
+                   .tile_stride = 2048,
+                   .site_stride = CT * 2048,
+                   .low = (uint8_t *)A.low,
+                   .low_ring = LOWS,
+                   .low_busy = low_busy};
+  product(&p, CT, CT, frames);
+  return joined;
+}
 // Queries of the frames q0..8 (or ..q1), keys and values of the frames k0..k1-1. keep: where to store keys and values of old frames, or 0. loaded: the transfer
 // that loads them, or 0
 static void attention(int q0, int q1, int k0, int k1, V *keep, Dma *loaded) {
@@ -315,19 +341,15 @@ static void attention(int q0, int q1, int k0, int k1, V *keep, Dma *loaded) {
   Job j = {.x = A.x, .z = A.n, .p = np, .band = k0};
   finish(post(tokens_task, &j, k1 - k0, 0, 0, 0, -1));
   // queries, keys, values: 16 output tiles each
-  Place p = {
-      .in = (uint8_t *)(A.n + q0 * CT * 16), .in_stride = CT * 2048, .out = (uint8_t *)(A.q + q0 * CT * 16), .tile_stride = 2048, .site_stride = CT * 2048};
-  int queries = -1;
+  int queries = -1, joined = -1;
   if (frames) {
-    product(&p, CT, CT, frames);
+    joined = token_product(A.n + q0 * CT * 16, A.q + q0 * CT * 16, frames);
     Job q = {.p = &s->q, .band = q0};
-    queries = post(query_task, &q, HEADS * frames, 0, 0, 0, -1);
+    queries = post(query_task, &q, HEADS * frames, 0, 0, 0, joined);
   }
-  p.in = (uint8_t *)(A.n + k0 * CT * 16);
-  p.out = (uint8_t *)(A.k + k0 * CT * 16);
-  product(&p, CT, CT, k1 - k0);
-  p.out = (uint8_t *)(A.v + k0 * CT * 16);
-  product(&p, CT, CT, k1 - k0);
+  token_product(A.n + k0 * CT * 16, A.k + k0 * CT * 16, k1 - k0);
+  joined = token_product(A.n + k0 * CT * 16, A.v + k0 * CT * 16, k1 - k0);
+  finish(joined);
   if (loaded) arrive(loaded);  // it also writes the place of the newest frame
   Job k = {.p = s, .band = k0};
   int ready_kv = post(key_task, &k, HEADS * (k1 - k0), 0, 0, 0, -1);
@@ -378,35 +400,55 @@ static void attention(int q0, int q1, int k0, int k1, V *keep, Dma *loaded) {
     }
   }
   V *ring = A.p[0] + 2 * TRI(q0) * 16;
-  Job u = {.x = A.x + q0 * CT * 16, .b = ring, .sites = frames, .tiles = CT};
-  const int sum = post(update_task, &u, CT, 1, tiles_done + 1, 1, -1);
+  V *low = A.p[1] + 2 * TRI(q0) * 16;
+  Job u = {.x = A.x + q0 * CT * 16, .b = ring, .q = low, .sites = frames, .tiles = CT};
+  const int sum = post(update2_task, &u, CT, 1, tiles_done + 1, 1, -1);
   const Place o = {.in = (uint8_t *)(A.q + q0 * CT * 16),
                    .in_stride = CT * 2048,
                    .out = (uint8_t *)ring,
                    .tile_stride = frames * 2048,
                    .site_stride = 2048,
                    .ring = RING_B,
-                   .busy = busy};
+                   .busy = busy,
+                   .low = (uint8_t *)low,
+                   .low_ring = LOWS,
+                   .low_busy = low_busy};
   product(&o, CT, CT, frames);
   finish(sum);
 }
 // x: 16 channel tiles in each frame. n, h, b: memory for the normalized tokens, the hidden tokens and the sums
 static void token_mlp(V *x, V *n, V *h, V *b, int frames) {
   const NormParams *np = take(128 + 2 * CT * 128);
-  const BlockParams *p = take(128 + 2 * CT * sizeof(GeluTile));
+  const GeluTile *p = take(2 * CT * sizeof(GeluTile));
   V *keep = gelu_lines;
   gelu_lines = keep - 2;  // the other gelu
   Job j = {.x = x, .z = n, .p = np};
   finish(post(tokens_task, &j, frames, 0, 0, 0, -1));
-  Job g = {.h = h, .p = p, .hidden = 2 * CT, .sites = frames, .per = 2};
-  const int smooth = post(gelu_task, &g, CT, 1, tiles_done + 2, 2, -1);
-  const Place one = {.in = (uint8_t *)n, .in_stride = CT * 2048, .out = (uint8_t *)h, .tile_stride = 2048, .site_stride = 2 * CT * 2048};
+  V *low = b + RING_B * frames * 16;  // the second pass
+  Job g = {.h = h, .p = p, .q = low, .hidden = 2 * CT, .sites = frames, .per = 2};
+  const int smooth = post(gelu2_task, &g, CT, 1, tiles_done + 2, 2, -1);
+  const Place one = {.in = (uint8_t *)n,
+                     .in_stride = CT * 2048,
+                     .out = (uint8_t *)h,
+                     .tile_stride = 2048,
+                     .site_stride = 2 * CT * 2048,
+                     .low = (uint8_t *)low,
+                     .low_ring = LOWS,
+                     .low_busy = low_busy};
   product(&one, CT, 2 * CT, frames);
-  Job u = {.x = x, .b = b, .sites = frames, .tiles = CT};
-  const int sum = post(update_task, &u, CT, 1, tiles_done + 1, 1, -1);
+  Job u = {.x = x, .b = b, .q = low, .sites = frames, .tiles = CT};
+  const int sum = post(update2_task, &u, CT, 1, tiles_done + 1, 1, -1);
   finish(smooth);
-  const Place two = {
-      .in = (uint8_t *)h, .in_stride = 2 * CT * 2048, .out = (uint8_t *)b, .tile_stride = frames * 2048, .site_stride = 2048, .ring = RING_B, .busy = busy};
+  const Place two = {.in = (uint8_t *)h,
+                     .in_stride = 2 * CT * 2048,
+                     .out = (uint8_t *)b,
+                     .tile_stride = frames * 2048,
+                     .site_stride = 2048,
+                     .ring = RING_B,
+                     .busy = busy,
+                     .low = (uint8_t *)low,
+                     .low_ring = LOWS,
+                     .low_busy = low_busy};
   product(&two, 2 * CT, CT, frames);
   finish(sum);
   gelu_lines = keep;
@@ -467,7 +509,7 @@ static void temporal(int side, const V *features) {
 }
 // The old frames of the window after this one
 static void prepare_side(int side) {
-  take(2 * (128 + 2 * CT * 128 + 128 + 2 * CT * sizeof(GeluTile)));
+  take(2 * (128 + 2 * CT * 128 + 2 * CT * sizeof(GeluTile)));
   const V *scale = take(CT * 128), *pos = take(FRAMES * 256 * 128);  // not the summaries
   Job t = {.p = scale, .q = pos, .b = (V *)guessed, .n = side, .per = now + 1, .band = 0};
   finish(post(tokens_in_task, &t, OLD, 0, 0, 0, -1));

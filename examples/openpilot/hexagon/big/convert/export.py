@@ -79,24 +79,16 @@ class File:
   def norm(self, m):
     C = len(m.I)
     h = np.zeros(32, np.float32)
-    h[:4] = 1 / C, float(m.eps), float(m.kg), float(m.km)
+    h[:4], h[5] = (1 / C, float(m.eps), float(m.kg), float(m.km)), float(m.center)
     h = h.view(np.int32)
     h[4] = int(m.R)
     self.add(h, np.stack([halves(n(m.f)), halves(n(m.I))], 1))
 
-  def gelu(self, g, hidden):
-    p, po, t = (n(x)[::32].astype(int) for x in (g.p, g.po, g.shift))
-    up = po - p
-    v = np.zeros((hidden // 32, 8), np.int32)
-    v[:, 0], v[:, 1], v[:, 2], v[:, 3], v[:, 4], v[:, 5] = (
-      t,
-      n(g.limit)[::32],
-      n(g.size)[::32],
-      n(g.zero)[::32] + 32768,
-      np.maximum(up, 0),
-      np.where(up < 0, 2.0 ** (15 + up), 0),
-    )
-    return v
+  def gelu(self, g):
+    """For each tile of 32 channels: shift, limit and size, then the vectors of the scales and of the codes for 0"""
+    head = np.zeros((len(g.p) // 32, 32), np.int32)
+    head[:, 0], head[:, 1], head[:, 2] = (n(x)[::32] for x in (g.shift, g.limit, g.size))
+    self.add(np.concatenate([head.view(np.uint16), halves(n(g.scale)), halves(n(g.zero) + 32768)], 1))
 
   def write(self, path):
     params, table = b''.join(self.params), np.array(self.list + self.second, np.uint32).tobytes()
@@ -121,8 +113,7 @@ def vision(f, L):
 
   def block(s, b):
     t, C = f'stages.{s}.blocks.{b}.', 256 << s
-    h = np.zeros(32, np.int32)
-    f.add(np.concatenate([h, f.gelu(L[t + 'gelu'], 4 * C).reshape(-1)]))
+    f.gelu(L[t + 'gelu'])
     f.norm(L[t + 'norm'])
     d = L[t + 'conv_dw']
     q = np.pad(n(d.q), ((0, 0), (0, 0), (1, 0))).reshape(-1, 32, 28, 2).transpose(0, 2, 1, 3).astype(np.int16)  # channel tile, 7 x 4 pairs, channel, 2
@@ -157,7 +148,7 @@ def policy(f, P, w, narrow_weights):
   def mlp(name):
     L = P[name]
     f.norm(L.norm)
-    f.add(np.concatenate([np.zeros(32, np.int32), f.gelu(L.gelu, 1024).reshape(-1)]))
+    f.gelu(L.gelu)
     f.matrix(L.fc)
     f.matrix(L.proj)
 
@@ -229,9 +220,10 @@ def policy(f, P, w, narrow_weights):
     S.chunks += [planes[i : i + per].tobytes() + tail[i : i + per].tobytes() for i in range(0, nt, per)]
 
   def net(name):
-    S.add(W(name + '.norm.weight'), W(name + '.norm.bias'))
-    narrow(narrow_weights[name + '.c_fc'])
-    narrow(narrow_weights[name + '.c_proj'])
+    a, b = (narrow_weights[name + k] for k in ('.c_fc', '.c_proj'))
+    S.add(W(name + '.norm.weight') / a['s'].double().numpy(), W(name + '.norm.bias') / a['s'].double().numpy(), 1 / b['s'].double().numpy())
+    narrow(a)
+    narrow(b)
 
   def last(names):
     S.matrix(np.concatenate([W(k + '.weight') for k in names]), np.concatenate([W(k + '.bias') for k in names]))

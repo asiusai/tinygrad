@@ -25,8 +25,8 @@ def sequences(paths, windows=4):
 
 
 def calibration_images(count):
-  """One or more images from each calibration drive, in random order. The array is cached on disk."""
-  path = f'calibration-{count}.npy'
+  """One or more images from each calibration drive. The last ones come from other drives than the first ones. The array is cached on disk."""
+  path = f'calibration-images-{count}.npy'
   if not os.path.exists(path):
     paths, rng, out = files('calibration'), np.random.default_rng(0), np.empty((count, 24, 128, 256), np.uint8)
     order = rng.permutation(len(paths))
@@ -34,7 +34,7 @@ def calibration_images(count):
       planes, turn = np.load(paths[order[k % len(paths)]])['planes'], k // len(paths)
       i, j = turn % len(planes), 8 - 5 * (turn // len(planes))
       out[k] = np.stack([planes[i, j], planes[i, j + 1]], 1).reshape(24, 128, 256)
-    np.save(path, out[rng.permutation(count)])
+    np.save(path, out[np.argsort(np.arange(count) % len(paths), kind='stable')])
   return torch.from_numpy(np.load(path))
 
 

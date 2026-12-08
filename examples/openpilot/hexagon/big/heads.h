@@ -19,6 +19,8 @@ static void mlp(const float *x, float *y) {
   normalize((const V *)x, (V *)small, 1, 16, take_params(1024));
   matrix8(small, wide, 1, 512, 1024);
   rectify((V *)wide, 32, gelu_curve);
+  const V *scale = take_params(1024);  // of the inputs of the next matrix
+  for (int i = 0; i < 32; i++) ((V *)wide)[i] = mulf(((V *)wide)[i], scale[i]);
   matrix8(wide, small, 1, 1024, 512);
   for (int i = 0; i < 16; i++) ((V *)y)[i] = addf(((const V *)x)[i], ((V *)small)[i]);
 }

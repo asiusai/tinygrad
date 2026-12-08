@@ -5,7 +5,7 @@ import torch
 from images import mixed_controls
 from model import Big
 from policy import compare, features, outputs
-from sim import gptq
+from sim import SCALES, best_steps, rounded
 
 
 class Catch(Big):
@@ -37,13 +37,17 @@ if __name__ == '__main__':
         continue
       x = torch.cat(v)
       W = full[k + '.weight']
+      one = torch.ones_like(x[0])
+      s = best_steps(W.abs(), x.var(0).clamp(min=1e-12), one / 100, one * 100, one)  # the DSP divides the inputs by them
+      s = s / s.max()
+      x = x / s
       mu = x.mean(0)
       H = (x - mu).T @ (x - mu) / len(x)
-      r = W.abs().amax(1).clamp(min=1e-12) / 127
-      q = gptq(W, H, r, damp=3e-2)
-      bias = -((q * r[:, None] - W) @ mu)
-      saved[k] = dict(q=q.cpu(), r=r.cpu(), bias=bias.cpu())
-      m.w[k + '.weight'] = q * r[:, None]
+      r = (W * s).abs().amax(1).clamp(min=1e-12) / 127
+      q, r = rounded(W * s, H, [r * c for c in SCALES], 3e-2)
+      bias = -((q * r[:, None] - W * s) @ mu)
+      saved[k] = dict(q=q.cpu(), r=r.cpu(), bias=bias.cpu(), s=s.cpu())
+      m.w[k + '.weight'] = q * r[:, None] / s
       m.w[k + '.bias'] = full.get(k + '.bias', torch.zeros(len(W), device=m.d)) + bias
     torch.save(saved, 'heads.pt')
     compare('test images', outputs(m, t, c), Y)

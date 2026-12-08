@@ -11,10 +11,11 @@ static inline void fetch(const void *p, int bytes) { Q6_l2fetch_AP((void *)p, ((
 static inline V low_part(V d) { return Q6_Vh_vasr_VhR(Q6_Vh_vadd_VhVh_sat(d, splat(128)), 8); }  // the code / 256, for 16-bit weights
 
 // ***** gelu *****
-// gelu(x) = max(x, 0) - h(|x|). Input 2^-p and output 2^-po per code. The table has 64 lines of h on 0..4.
+// gelu(x) = max(x, 0) - h(|x|). The input has 2^-p per code. Each channel has its own output scale. The table has 64 lines of h on 0..4.
 typedef struct {
-  int shift, limit, size, zero, up, down, spare[2];
-} GeluTile;  // up: po - p. down: multiplier 2^(15 + po - p) when that is negative, or 0
+  int shift, limit, size, spare[29];
+  V scale, zero;
+} GeluTile;  // size: units of the table per input code. zero: the output code of 0
 static V *gelu_lines;  // base and slope, in VTCM
 static inline VV lookup(V index, V table) {
   VV r = Q6_Wh_vlut16_VbVhR(index, table, 0);
@@ -25,10 +26,9 @@ static inline VV lookup(V index, V table) {
 // x: one tile in each of `sites` site tiles, stride vectors apart.
 // Four vectors at a time: each result needs a long chain of instructions, and the vector unit can work on several chains. more: the pass with the low weight
 // bytes, or 0
-static inline __attribute__((always_inline)) void gelu_loop(V *restrict x, int stride, int sites, const GeluTile *g, const V *lines, const V *restrict more,
-                                                            int falls) {
-  const V sign = SIGN, c0 = lines[0], c1 = lines[1], limit = splat(g->limit), zero = splat(g->zero), part = splat(511);
-  const int shift = g->shift, size = g->size * 0x10001, up = falls ? g->down * 0x10001 : g->up;
+static inline __attribute__((always_inline)) void gelu_loop(V *restrict x, int stride, int sites, const GeluTile *g, const V *lines, const V *restrict more) {
+  const V sign = SIGN, c0 = lines[0], c1 = lines[1], limit = splat(g->limit), scale = g->scale, zero = g->zero, part = splat(511), none = Q6_V_vzero();
+  const int shift = g->shift, size = g->size * 0x10001;
 #define EACH(m) m(0) m(1) m(2) m(3)
 #define IN(k) V a##k = x[i + k];
 #define ADD_LOW(k) a##k = Q6_Vuh_vadd_VuhVuh_sat(a##k, more[k]);
@@ -38,42 +38,25 @@ static inline __attribute__((always_inline)) void gelu_loop(V *restrict x, int s
 #define PLACE(k)                            \
   const V n##k = Q6_Vuh_vlsr_VuhR(u##k, 9); \
   u##k = Q6_Vh_vasl_VhR(Q6_V_vand_VV(u##k, part), 6); /* the line, and the position on it */
-#define RISE(k)                               \
-  a##k = Q6_Vh_vmax_VhVh(a##k, Q6_V_vzero()); \
-  a##k = falls ? Q6_Vh_vmpy_VhRh_s1_rnd_sat(a##k, up) : Q6_Vh_vasl_VhR(a##k, up);
+#define OUT(k)                                                                                 \
+  a##k = Q6_Vh_vsub_VhVh(Q6_Vh_vmax_VhVh(a##k, none), Q6_Vh_vmpy_VhRh_s1_rnd_sat(h##k, size)); \
+  x[i + k] = Q6_Vh_vadd_VhVh(Q6_Vh_vmpy_VhVh_s1_rnd_sat(a##k, scale), zero);
   for (int t = 0; t < sites; t++, x += stride) {
     for (int i = 0; i < 16; i += 4) {
       EACH(IN) if (more) { EACH(ADD_LOW) more += 4; }
       EACH(SPLIT) EACH(PLACE) const V index = Q6_Vb_vshuffe_VbVb(n1, n0), index2 = Q6_Vb_vshuffe_VbVb(n3, n2);
       const VV b01 = lookup(index, c0), s01 = lookup(index, c1), b23 = lookup(index2, c0), s23 = lookup(index2, c1);
-      V h0 = Q6_Vh_vadd_VhVh(Q6_V_lo_W(b01), Q6_Vh_vmpy_VhVh_s1_rnd_sat(Q6_V_lo_W(s01), u0)),
-        h1 = Q6_Vh_vadd_VhVh(Q6_V_hi_W(b01), Q6_Vh_vmpy_VhVh_s1_rnd_sat(Q6_V_hi_W(s01), u1));
-      V h2 = Q6_Vh_vadd_VhVh(Q6_V_lo_W(b23), Q6_Vh_vmpy_VhVh_s1_rnd_sat(Q6_V_lo_W(s23), u2)),
-        h3 = Q6_Vh_vadd_VhVh(Q6_V_hi_W(b23), Q6_Vh_vmpy_VhVh_s1_rnd_sat(Q6_V_hi_W(s23), u3));
-      EACH(RISE)
-#define OUT(k)                                                          \
-  h##k = Q6_Vh_vsub_VhVh(zero, Q6_Vh_vmpy_VhRh_s1_rnd_sat(h##k, size)); \
-  h##k = Q6_Vuh_vadd_VuhVuh_sat(a##k, h##k);                            \
-  x[i + k] = h##k;
+      const V h0 = Q6_Vh_vadd_VhVh(Q6_V_lo_W(b01), Q6_Vh_vmpy_VhVh_s1_rnd_sat(Q6_V_lo_W(s01), u0)),
+              h1 = Q6_Vh_vadd_VhVh(Q6_V_hi_W(b01), Q6_Vh_vmpy_VhVh_s1_rnd_sat(Q6_V_hi_W(s01), u1)),
+              h2 = Q6_Vh_vadd_VhVh(Q6_V_lo_W(b23), Q6_Vh_vmpy_VhVh_s1_rnd_sat(Q6_V_lo_W(s23), u2)),
+              h3 = Q6_Vh_vadd_VhVh(Q6_V_hi_W(b23), Q6_Vh_vmpy_VhVh_s1_rnd_sat(Q6_V_hi_W(s23), u3));
       EACH(OUT)
     }
   }
 }
-static __attribute__((noinline)) void gelu_up(V *x, int stride, int sites, const GeluTile *g, const V *lines) { gelu_loop(x, stride, sites, g, lines, 0, 0); }
-static __attribute__((noinline)) void gelu_down(V *x, int stride, int sites, const GeluTile *g, const V *lines) { gelu_loop(x, stride, sites, g, lines, 0, 1); }
-static __attribute__((noinline)) void gelu_up2(V *x, int stride, int sites, const GeluTile *g, const V *lines, const V *more) {
-  gelu_loop(x, stride, sites, g, lines, more, 0);
-}
-static __attribute__((noinline)) void gelu_down2(V *x, int stride, int sites, const GeluTile *g, const V *lines, const V *more) {
-  gelu_loop(x, stride, sites, g, lines, more, 1);
-}
-static void gelu_tile(V *x, int stride, int sites, const GeluTile *g, const V *lines) {
-  if (g->down) gelu_down(x, stride, sites, g, lines);
-  else gelu_up(x, stride, sites, g, lines);
-}
-static void gelu_tile2(V *x, int stride, int sites, const GeluTile *g, const V *lines, const V *more) {
-  if (g->down) gelu_down2(x, stride, sites, g, lines, more);
-  else gelu_up2(x, stride, sites, g, lines, more);
+static __attribute__((noinline)) void gelu_tile(V *x, int stride, int sites, const GeluTile *g, const V *lines) { gelu_loop(x, stride, sites, g, lines, 0); }
+static __attribute__((noinline)) void gelu_tile2(V *x, int stride, int sites, const GeluTile *g, const V *lines, const V *more) {
+  gelu_loop(x, stride, sites, g, lines, more);
 }
 
 // ***** depthwise 7 x 7 *****
@@ -142,25 +125,11 @@ static __attribute__((noinline)) void depthwise_rows(V *acc, const V *x, int x_s
 // out = (d * G + M * I) >> R. G and M belong to a site, f and I to a channel.
 typedef struct {
   float inverse, eps, gain, offset;
-  int shift, spare[27];
+  int shift;
+  float center;  // of mean / sd
+  int spare[26];
   V fi[];
 } NormParams;  // per channel tile: f, then I
-static inline float root(float x) {  // 1 / sqrt(x) with ordinary single-precision operations: the same bits on a PC. Error below 1e-5
-  union {
-    float f;
-    int i;
-  } u = {.f = x};
-  u.i = 0x5f375a86 - (u.i >> 1);
-  float y = u.f;
-  const float h = 0.5f * x;
-  for (int i = 0; i < 2; i++) {
-    float t = y * y;
-    t = h * t;
-    t = 1.5f - t;
-    y = y * t;
-  }
-  return y;
-}
 static inline int nearest(float x, int limit) {
   int i;
   __asm__("%0=convert_sf2w(%1)" : "=r"(i) : "r"(x));
@@ -195,7 +164,7 @@ static __attribute__((noinline)) void norm_tile(const V *d, V *out, int tiles, c
   // All 32 sites together
   const V inverse = F(p->inverse), mean = mulf(whole_to_float(pair_sums(sums)), inverse),
           var = addf(subf(mulf(whole_to_float(pair_sums(squares)), inverse), mulf(mean, mean)), F(p->eps)), y = roots(var);
-  const V G = nearest_codes(y, p->gain, 32767), O = nearest_codes(mulf(mean, y), -p->offset, 32767);
+  const V G = nearest_codes(y, p->gain, 32767), O = nearest_codes(subf(F(p->center), mulf(mean, y)), p->offset, 32767);
   *(V *)g = Q6_Vh_vpacke_VwVw(G, G);
   *(V *)o = Q6_Vh_vpacke_VwVw(O, O);  // halfword pairs
   const int R = p->shift;

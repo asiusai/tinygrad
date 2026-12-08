@@ -1,50 +1,67 @@
 """Build the integer vision network layer by layer: writes vision.pt. Needs ranges.pt and policy.pt, 2048 calibration images and 12 GB of GPU memory."""
 
-import sys, time
+import copy, sys, time
 import torch
 import torch.nn.functional as F
 from images import calibration_images, controls, files, sequences
 from model import BLOCKS, SLICES, Big
-from sim import depthwise, double, gelu, matrix, mul15, norm, run, sat
+from sim import best_steps, depthwise, double, gelu, matrix, mul15, norm, run, sat
 
 
 class Moments:
-  """Mean and covariance of codes"""
+  """Mean and covariance of codes d, and the covariance of an error e with them"""
 
   def __init__(self):
     self.n = 0
 
-  def add(self, d):
+  def add(self, d, e=None):
     d = d.reshape(-1, d.shape[-1])
     if not self.n:
       self.mu0 = d.mean(0)
-      self.s = 0
-      self.H = 0
+      self.s = self.H = self.C = self.se = 0
     f = d - self.mu0
     self.n += len(f)
     self.s = self.s + f.sum(0).double()
     self.H = self.H + f.T.contiguous() @ f
+    if e is not None:
+      e = e.reshape(-1, e.shape[-1])
+      self.C = self.C + e.T.contiguous() @ f
+      self.se = self.se + e.sum(0).double()
+
+  def join(self, other):
+    """The moments of both sets. They need the same mu0."""
+    for k in ('n', 's', 'H', 'C', 'se'):
+      setattr(self, k, getattr(self, k) + getattr(other, k))
+    return self
 
   def done(self):
     m = (self.s / self.n).float()
     self.mean = self.mu0 + m
     self.H = self.H / self.n - m[:, None] * m[None]
+    if torch.is_tensor(self.C):
+      self.C = self.C / self.n - (self.se / self.n).float()[:, None] * m[None]
     return self
+
+
+def solve(C, H, damp):
+  """C (H + damp)^-1 on the CPU"""
+  A = H.double().cpu()
+  A.diagonal().add_(damp * A.diagonal().mean() + 1e-12)
+  return torch.cholesky_solve(C.double().cpu().T, torch.linalg.cholesky(A)).T.float().to(C.device)
 
 
 class Builder:
   # Layers with 16-bit weights: WIDE as twice the inputs, DOUBLE as two passes of the matrix engine
   WIDE, DOUBLE = ('stem', 'stages.1.downsample', 'stages.2.downsample', 'head'), ('stages.0.blocks',)
 
-  def __init__(self, big, ranges, feature_step, margin=1.4, pz=0.5, span=64, codes=4000, pomax=11, log=print, bs=32):
-    self.m, self.margin, self.pz, self.log, self.bs, self.span, self.pomax, self.codes, self.feature_step = (
+  def __init__(self, big, ranges, feature_step, margin=1.4, pz=0.5, span=512, codes=4000, log=print, bs=32):
+    self.m, self.margin, self.pz, self.log, self.bs, self.span, self.codes, self.feature_step = (
       big,
       margin,
       pz,
       log,
       bs,
       span,
-      pomax,
       codes,
       feature_step,
     )
@@ -59,25 +76,45 @@ class Builder:
     if 'stem' in name:
       step = (top * self.margin / 32767) * (peak.clamp(min=top * 1e-4) / top) ** self.pz
     elif step is None:
-      # The matrix after the norm sees weight * normalized value. Its rounding works best with inputs in similar steps there: large values get slightly larger steps.
       g = self.m.w[name + '.weight'].abs().clamp(min=1e-4)
-      x = (g * o['peak']).clamp(min=1e-4)
-      want = x**self.pz / g
-      k = (peak * self.margin / 32767 / want).max()
-      step = torch.minimum(k * want, (peak * self.margin / self.codes).clamp(min=(peak * self.margin / 32767).max() / 16))
-      step = torch.maximum(step, peak * self.margin / 32767)
+      low = peak * self.margin / 32767
+      start = (g * o['peak']).clamp(min=1e-4) ** self.pz / g  # inputs with similar steps after the weights of the norm
+      start = start * (low / start).max()
+      W = self.m.w[name.removesuffix('norm') + 'mlp.fc1.weight']
+      fine = any(k in name for k in self.DOUBLE)  # 16-bit weights
+      step = start.clamp(min=low, max=low * 32767 / self.codes) if fine else best_steps((W * g).abs(), o['variance'], low, low * 32767 / self.codes, start)
       step = step.clamp(min=step.max() / self.span)
-    return norm(step, (o['peak'] / step).max() * self.margin / 32767, i['invsd'], i['ratio'])
+    return norm(step, (o['peak'] / step).max() * self.margin / 32767, i['invsd'], i['high'], i['low'])
 
-  def matrix(self, name, stream, K, bias, step_out, zero=0.0):
-    """stream(): pairs (input codes, wanted output values). Returns the layer and its relative error."""
+  def matrix(self, name, stream, K, bias, step_out, zero=0.0, learn=False):
+    """stream(): pairs (input codes, wanted output values). Returns the layer and its relative error.
+    learn: change the weights so that they also remove earlier errors, as far as that works on other drives"""
     wide16 = any(k in name for k in self.WIDE)
     step_out = torch.as_tensor(step_out, device=K.device).float().expand(len(K))
-    M = Moments()
     low = (-32768 - zero) * step_out
-    for d, _ in stream():
-      M.add(d)
-    M.done()
+    M, other = Moments(), Moments()
+    for j, (d, t) in enumerate(stream()):
+      error = (t - (d.reshape(-1, d.shape[-1]) @ K.T.contiguous()).reshape(*d.shape[:-1], -1) - bias) * (t > low) if learn else None
+      if learn and j >= self.batches * 3 // 4:
+        if not other.n:
+          other.mu0, other.n, other.s, other.H, other.C, other.se = M.mu0, 1e-9, 0, 0, 0, 0
+        other.add(d, error)
+      else:
+        M.add(d, error)
+    if learn:
+      both = copy.copy(M).join(other)
+      M.done(), other.done()
+      best, damp = 0, None
+      for k in (1e-3, 3e-3, 1e-2, 3e-2, 1e-1, 0.3, 1, 3):
+        D = solve(M.C, M.H, k)
+        if (score := (((D @ other.H) * D).sum() - 2 * (D * other.C).sum()).item()) < best:
+          best, damp = score, k
+      M = both.done()
+      if damp:
+        D = solve(M.C, M.H, damp)
+        K, bias = K + D, bias - D @ M.mean + (M.se / M.n).float()
+    else:
+      M.done()
     two = any(k in name for k in self.DOUBLE)
     L = double(K, bias, step_out, M.mean, zero, M.H) if two else matrix(K, bias, step_out, M.H, M.mean, wide16, zero)
     self.layers[name] = L
@@ -109,6 +146,7 @@ class Builder:
     bs = self.bs
     n = len(img)
     parts = [slice(i, min(n, i + bs)) for i in range(0, n, bs)]
+    self.batches = len(parts)
     nm = self.steps(e + 'stem.1')
     self.layers['stem.1'] = nm
     K = w[e + 'stem.0.weight'] / 63.75 / 256
@@ -126,7 +164,7 @@ class Builder:
     sx = torch.maximum(
       torch.maximum(peaks(0), r['out.' + e + 'stem.1']['peak'] * g.abs() + beta.abs()) * self.margin / 32767, g.abs() * nm.tau * nm.step * 1.0001
     )
-    self.layers['stem.x'] = ((torch.round(g * nm.tau * nm.step / sx * 32768), torch.round(beta / sx)), sx)
+    self.layers['stem.x'] = ((torch.round(g * nm.tau * nm.step / sx * 32768), torch.round((beta - g * nm.center) / sx)), sx)
     a, b = self.layers['stem.x'][0]
     X, D = (torch.empty(n, h * v, 256, device=m.d, dtype=k) for k in (torch.float32, torch.int16))
     for s in parts:
@@ -151,7 +189,12 @@ class Builder:
         g, beta = (w[n0 + k].repeat_interleave(4) for k in ('.weight', '.bias'))
         W = w[e + name + '1.weight']
         L, err = self.matrix(
-          name + '1', lambda: ((fi(q), ff(q)) for q in parts), W * g * (nm.tau * nm.step).repeat_interleave(4), w[e + name + '1.bias'] + W @ beta, sx
+          name + '1',
+          lambda: ((fi(q), ff(q)) for q in parts),
+          W * g * (nm.tau * nm.step).repeat_interleave(4),
+          w[e + name + '1.bias'] + nm.bias(W, g, beta),
+          sx,
+          learn=True,
         )
         line = f'downsample {err:.3f} '
         X2, D2 = (torch.empty(n, h * v // 4, C, device=m.d, dtype=k) for k in (torch.float32, torch.int16))
@@ -178,18 +221,20 @@ class Builder:
       order = top.argsort(descending=True)
       tile = top[order].reshape(-1, 32).amax(1)
       p = torch.floor(torch.log2(32767 / (tile * self.margin))).clamp(8, 13)
-      po = (p + 1).clamp(max=self.pomax)
-      p, po = p.repeat_interleave(32), po.repeat_interleave(32)
+      p = p.repeat_interleave(32)
       W, B = w[fc1 + '.weight'][order], w[fc1 + '.bias'][order]
-      L1, e1 = self.matrix(name + 'mlp.fc1', lambda: ((ni(q), m.product(nf(q), W, B)) for q in parts), W * g * st, B + W @ beta, 2.0**-p)
-      ge = gelu(p, po)
-      self.layers[name + 'gelu'] = ge
-      gi = lambda q: ge.run(L1.run(ni(q)))
+      L1, e1 = self.matrix(name + 'mlp.fc1', lambda: ((ni(q), m.product(nf(q), W, B)) for q in parts), W * g * st, B + nm.bias(W, g, beta), 2.0**-p)
       gm = w[e + name + 'gamma'].reshape(-1)
       W2, B2 = w[fc2 + '.weight'][:, order] * gm[:, None], w[fc2 + '.bias'] * gm
+      low = 2.0**-p
+      fine = any(k in fc2 for k in self.DOUBLE)
+      e2 = r['lin.' + fc2]['variance'][order].clamp(min=1e-9)
+      ge = gelu(p, low.clamp(min=2.0**-11) if fine else best_steps(W2.abs(), e2, low, low.clamp(min=2.0**-8), low.clamp(min=2.0**-11), 3 * 127**2))
+      self.layers[name + 'gelu'] = ge
+      gi = lambda q: ge.run(L1.run(ni(q)))
       bf = lambda q: m.product(F.gelu(m.product(nf(q), W, B)), W2, B2)
-      K = W2 * 2.0**-po
-      L2, e2 = self.matrix(name + 'mlp.fc2', lambda: ((gi(q), bf(q)) for q in parts), K, B2 - K @ ge.zero, sx)
+      K = W2 * ge.step
+      L2, e2 = self.matrix(name + 'mlp.fc2', lambda: ((gi(q), bf(q) + X[q] - D[q] * sx) for q in parts), K, B2 - K @ ge.zero, sx, learn=True)
       for q in parts:
         y = L2.run(gi(q))
         X[q] += bf(q)
@@ -207,8 +252,9 @@ class Builder:
       'head.fc',
       lambda: ((nm.run(D[q].float()), m.linear(e + 'head.fc', m.norm(n0, X[q]))) for q in parts),
       W * g * (nm.tau * nm.step),
-      w[e + 'head.fc.bias'] + W @ beta,
+      w[e + 'head.fc.bias'] + nm.bias(W, g, beta),
       step,
+      learn=True,
     )
     self.layers['feature_step'] = step
     self.log(f'features {err:.3f} % on the calibration images')
