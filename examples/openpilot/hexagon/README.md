@@ -75,6 +75,7 @@ LLVM does not assemble HMX. `dsp/kernels.h` has the instruction words with fixed
 - Weight byte `(k, c)`: `k/4*128 + c*4 + k%4` in a 1024-byte tile.
 - Input, weight and output tiles must start at 2 KB boundaries. A wrong address gives wrong numbers, not an error. A weight plane needs an even number of tiles, but the input can have an odd number.
 - Output: `t = (sum(low byte * weight) >> 8) + sum(high byte * weight) + bias`, then `t = t << (e-8)` (or a right shift), then `t * (1024+m) >> 18`, limited to 0..65535 with `:sat`. Scale word: `e<<10 | m`. Bias is the second group of 32 words.
+- `mxmem` limits: the number of bytes - 1. The weights of `n` input tiles have `n * 1024` bytes, half of the input. A larger limit gives the same result, but an input tile takes 24 cycles instead of 16.
 - `-128 * sum(weights)` in the bias word removes an activation offset of 32768.
 - Without `:sat`, a negative result is correct only for `m = 0` (modulo 2^16).
 
@@ -85,6 +86,7 @@ LLVM does not assemble HMX. `dsp/kernels.h` has the instruction words with fixed
 - DSP threads have small stacks. Put large vector arrays in static memory.
 - Never use `memcpy` on data that HVX wrote. Copy images, filter weights and tables to VTCM before the inner loops.
 - A prefetch (`l2fetch`) outside of the mapped memory stops the DSP process.
+- `release(Rs):at`, also from C11 atomics, waits for the memory traffic of all threads. Before `dmstart` and `dmlink`, `release(Rs):st` is enough. It is not enough for a signal to another thread: use `syncht`.
 - DMA works in the unsigned process: 15 GB/s, or 21.6 GB/s when it does not look in the caches for its source (control bit 29). Flush the source from the caches first. Bit 28 (the same for the destination) stops the process. HVX copies reach 14 GB/s.
 
 ## Session rules

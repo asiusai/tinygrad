@@ -16,11 +16,11 @@ static inline __attribute__((always_inline)) void hmx_bias(const void *bias) {
 // Multiply input tiles by weight tiles and store one 32-site output tile with saturation.
 static inline __attribute__((always_inline)) void hmx_dot(const void *act, const void *weight, void *out, unsigned limit) {
   register const void *r0 __asm__("r0") = act; register const void *r1 __asm__("r1") = weight;
-  register void *r2 __asm__("r2") = out; register unsigned r3 __asm__("r3") = limit;
+  register void *r2 __asm__("r2") = out; register unsigned r3 __asm__("r3") = limit; register unsigned r4 __asm__("r4") = limit / 2;      // the weights have half of the bytes. A larger limit costs time
   __asm__ volatile(".word 0x78004006, 0xa6e0c011\n"   /* { r6=#0; mxclracc } */
-                   ".word 0x920043e0, 0x9201e3e0\n"   /* { activation.ub=mxmem(r0,r3):deep; weight.b=mxmem(r1,r3) } */
+                   ".word 0x920043e0, 0x9201e4e0\n"   /* { activation.ub=mxmem(r0,r3):deep; weight.b=mxmem(r1,r4) } */
                    ".word 0xa6e2e60a\n"               /* { mxmem(r2,r6):after:sat.uh=acc:2x1 } */
-                   : : "r"(r0), "r"(r1), "r"(r2), "r"(r3) : "r6", "memory");
+                   : : "r"(r0), "r"(r1), "r"(r2), "r"(r3), "r"(r4) : "r6", "memory");
 }
 
 #define SIGN Q6_Vh_vsplat_R(0x80008000)

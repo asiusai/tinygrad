@@ -69,7 +69,7 @@ static void queue_chunk(void) {
   volatile Dma *d = &stream.d[i % (SLOTS + 1)];
   d->next = 0; d->control = stream.sizes[i] | 1u << 29; d->src = (uint32_t)(uintptr_t)(stream.base + stream.offset); d->dst = (uint32_t)(uintptr_t)(stream.vtcm + i % SLOTS * SLOT);
   stream.offset += stream.sizes[i];
-  __asm__ volatile("{ release(%0):at }" : : "r"(d) : "memory");
+  __asm__ volatile("{ release(%0):st }" : : "r"(d) : "memory");
   if (i == 0) __asm__ volatile("dmstart(%0)" : : "r"(d) : "memory");
   else __asm__ volatile("dmlink(%0,%1)" : : "r"(stream.tail), "r"(d) : "memory");
   stream.tail = (Dma *)d;
@@ -90,18 +90,18 @@ static void free_chunk(void) { stream.used++; queue_chunk(); }
 // Output codes of one tile: the exact sum for the high weight bytes (coarse and fine store), and the sum for the low bytes.
 static inline __attribute__((always_inline)) void hmx_sums(const void *act, const uint8_t *weight, uint8_t *out, const uint8_t *bias, unsigned limit, int plane) {
   register const void *r0 __asm__("r0") = act; register const void *r1 __asm__("r1") = weight; register void *r2 __asm__("r2") = out;
-  register const void *r3 __asm__("r3") = bias; register unsigned r4 __asm__("r4") = limit;
+  register const void *r3 __asm__("r3") = bias; register unsigned r4 __asm__("r4") = limit; register unsigned r8 __asm__("r8") = limit / 2;
   register const void *r5 __asm__("r5") = bias + 256; register void *r7 __asm__("r7") = out + 2048;
   __asm__ volatile(".word 0x9203c3fe\n"               /* { bias=mxmem2(r3) } */
                    ".word 0x78004006, 0xa6e0c011\n"   /* { r6=#0; mxclracc } */
-                   ".word 0x920044e0, 0x9201e4e0\n"   /* { activation.ub=mxmem(r0,r4):deep; weight.b=mxmem(r1,r4) } */
+                   ".word 0x920044e0, 0x9201e8e0\n"   /* { activation.ub=mxmem(r0,r4):deep; weight.b=mxmem(r1,r8) } */
                    ".word 0xa6e2e60e\n"               /* { mxmem(r2,r6):after:retain:sat.uh=acc:2x1 } */
                    ".word 0x9205c3fe\n"               /* { bias=mxmem2(r5) } */
                    ".word 0xa6e7e60b\n"               /* { mxmem(r7,r6):after.uh=acc:2x1 } */
-                   : : "r"(r0), "r"(r1), "r"(r2), "r"(r3), "r"(r4), "r"(r5), "r"(r7) : "r6", "memory");
+                   : : "r"(r0), "r"(r1), "r"(r2), "r"(r3), "r"(r4), "r"(r5), "r"(r7), "r"(r8) : "r6", "memory");
   register const void *l1 __asm__("r1") = weight + plane; register void *l2 __asm__("r2") = out + 4096; register const void *l3 __asm__("r3") = bias + 512;
-  __asm__ volatile(".word 0x9203c3fe\n.word 0x78004006, 0xa6e0c011\n.word 0x920044e0, 0x9201e4e0\n.word 0xa6e2e60a\n"
-                   : : "r"(r0), "r"(l1), "r"(l2), "r"(l3), "r"(r4) : "r6", "memory");
+  __asm__ volatile(".word 0x9203c3fe\n.word 0x78004006, 0xa6e0c011\n.word 0x920044e0, 0x9201e8e0\n.word 0xa6e2e60a\n"
+                   : : "r"(r0), "r"(l1), "r"(l2), "r"(l3), "r"(r4), "r"(r8) : "r6", "memory");
 }
 static V *engine;        // VTCM: 80 KB for the input tiles, then 6 KB for the output tiles
 // out[rows][outputs] = in[rows][inputs] * weights + bias. inputs is a multiple of 64 and outputs of 32. Each row has its own input scale.
