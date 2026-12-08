@@ -1,0 +1,96 @@
+# openpilot models on the Hexagon DSP
+
+The small driving model and the driver monitoring model of openpilot run on the Hexagon v68 DSP (NPU) of a Qualcomm QCS6490, for example on a Radxa Dragon Q6A.
+One DSP program does it. It uses no QNN and no Qualcomm user libraries: only the FastRPC driver of mainline Linux.
+The models are the stock ONNX files. They are not trained again. Their weights become 16-bit integers.
+
+| | GPU (stock openpilot) | NPU |
+| --- | --- | --- |
+| Driving model, time per frame | 28 ms | 11 ms |
+| Driver monitoring model, time per frame | 13 ms | 4.9 ms |
+| Power of both models at 20 Hz, over idle | 2.4 W | 0.6 W |
+| Driving, error of all outputs against full precision | 0.31 % | 0.09 % |
+| Driver monitoring, error of all outputs against full precision | 0.72 % | 0.15 % |
+
+Results of `check_npu.py --stats`: both models together on one board, and 1,000 frames for each model from drives that the calibration did not see.
+The driving model has steered a car. Driver monitoring was only tested with recorded drives and simulated cameras.
+
+## Use
+
+Use [asiusai/openpilot](https://github.com/asiusai/openpilot). On a Dragon, its build runs `compile_npu.py` once for each model. That takes about 3 seconds on the device.
+openpilot's `hexagond` owns the DSP session. modeld and dmonitoringmodeld connect to it.
+
+| File | Use |
+| --- | --- |
+| `compile_npu.py` | Convert the ONNX file that belongs to a calibration file. Needs only NumPy |
+| `calibrate.py` | Make a calibration file from camera images, and compute the exact results of each DSP layer |
+| `dsp/model.dsp`, `dsp/` | The DSP program and its source |
+| openpilot: `models/driving_npu/*-calibration.npz` | The SHA-256 of the ONNX file, activation ranges and offset corrections. They contain no images |
+| openpilot: `check_npu.py` | Compare the NPU and the GPU with the full-precision models on recorded drives. Measure time and power. Export images for the calibration |
+| openpilot: `tests/npu_layers.py`, `tests/npu_drive.py` | Compare every layer bit for bit, and run simulated drives |
+
+## A new model
+
+A calibration file belongs to one ONNX file. The build stops with an error for any other file. Make the conversion for each new model in the same change that adds its ONNX file:
+
+1. Export camera images from one segment of each of 50 or more drives, with day, night and different roads. Keep some drives for step 4.
+
+   ```bash
+   python3 -m openpilot.selfdrive.modeld.check_npu --export IMAGES --model driving SEGMENT...
+   ```
+2. If `calibrate.py` reports a new structure: change the functions at the end of `compile_npu.py`, and the same sequence of layers in `dsp/model.c`, `dsp/policy.h` or `dsp/monitoring.h`. Then use `--new-structure`.
+3. Make the calibration. It replaces the old file in openpilot:
+
+   ```bash
+   python3 calibrate.py driving MODELS/driving_supercombo.onnx MODELS/driving_npu/driving-calibration.npz IMAGES/driving-*.npy
+   ```
+4. Build openpilot on a device. Then run `tests/npu_layers.py`, `check_npu.py` with other drives, and one hour of `tests/npu_drive.py`.
+5. Commit the calibration file together with the ONNX file. `tests/test_npu_models.py` fails when they do not belong together.
+
+Calibration matters. With ranges from 8 images the driving features had an error of 2.9 %, and with 72 drives 0.2 %.
+
+## Build the DSP program
+
+`HEXAGON_SDK=... dsp/build.sh` needs clang 18 with the Hexagon target, lld 18, and the headers of the [Hexagon SDK 6.4.0.2](https://github.com/snapdragon-toolchain/hexagon-sdk/releases/tag/v6.4.0.2).
+A change in the source, even in a comment, can change the order of the instructions. Test the final file.
+
+## Design
+
+- Convolution layers: all activations are 16-bit codes in HMX tile layout, with one scale per channel. Weights have 16 bits: HMX runs the high and the low bytes as two passes, and HVX adds the results.
+- A channel keeps a part of the largest range in its layer, because quiet channels can wake up on other roads. The corrections remove the mean error of each layer in order.
+- Depthwise layers use `vdmpy` on halfword pairs. Adjacent halfwords are adjacent sites of one channel.
+- A 3 x 3 filter on HMX is a pointwise layer on 9 shifted copies of its input. Put the filter position before the channel in the weights: each copy is then one shuffle.
+- Policy networks: single-precision vectors between matrix products. Each row of a matrix product has its own 16-bit input scale. Two HMX stores return the exact sum of the high weight bytes, and a third store the sum of the low bytes.
+- The policy reads 57 MB of weights per frame. DMA copies them in order to three 512 KB slots of VTCM (fast DSP memory) while HMX works.
+- Driver monitoring: the DSP scales the camera image. The transform has no rotation, so each line and each column has one source. The first layer sees 12 x 12 pixels every 8 pixels.
+- Both models need all of VTCM. `hexagond` runs one call at a time, and the driving model goes first.
+
+## HMX rules (v68)
+
+LLVM does not assemble HMX. `dsp/kernels.h` has the instruction words with fixed registers. `dsp/probe/hmx.c` checks the output rule.
+
+- `activation.ub` with `.uh=acc:2x1` multiplies 16-bit activations by 8-bit weights. `acc:2x2` (16-bit weights) needs v69.
+- One operation handles 32 sites and 32 output channels. Each input tile holds 32 sites x 32 channels.
+- Activation and output halfword `(site, channel)`: byte `site/2*128 + channel*4 + site%2*2` in a 2048-byte tile.
+- Weight byte `(k, c)`: `k/4*128 + c*4 + k%4` in a 1024-byte tile.
+- Input, weight and output tiles must start at 2 KB boundaries. A wrong address gives wrong numbers, not an error. A weight plane needs an even number of tiles, but the input can have an odd number.
+- Output: `t = (sum(low byte * weight) >> 8) + sum(high byte * weight) + bias`, then `t = t << (e-8)` (or a right shift), then `t * (1024+m) >> 18`, limited to 0..65535 with `:sat`. Scale word: `e<<10 | m`. Bias is the second group of 32 words.
+- `-128 * sum(weights)` in the bias word removes an activation offset of 32768.
+- Without `:sat`, a negative result is correct only for `m = 0` (modulo 2^16).
+
+## DSP rules
+
+- QCS6490 has two HVX contexts. A third vector thread waits forever.
+- Lock HVX before any function runs. The compiler uses vector instructions in ordinary code.
+- DSP threads have small stacks. Put large vector arrays in static memory.
+- Never use `memcpy` on data that HVX wrote. Copy images, filter weights and tables to VTCM before the inner loops.
+- A prefetch (`l2fetch`) outside of the mapped memory stops the DSP process.
+- DMA works in the unsigned process: 15 GB/s, or 21.6 GB/s when it does not look in the caches for its source (control bit 29). Flush the source from the caches first. Bit 28 (the same for the destination) stops the process. HVX copies reach 14 GB/s.
+
+## Session rules
+
+- The DSP can freeze when the kernel releases a process that still exits. Only a power cycle restores it. End the process (handle 4, method 2), wait 0.1 s, then close the device file.
+- Our session did 1,500 open/close cycles without a freeze, and 420 without the wait. QNN froze after 8 to 34.
+- Keep one session. Block signals around each call: the kernel repeats an interrupted call and never frees the session memory.
+- `SIGKILL` on `hexagond` leaks about 90 MB of kernel memory until the next boot. `SIGINT` and `SIGTERM` leak nothing.
+- One hour of simulated drives with both models: 136 drives with random stops, kills and restarts of every process. No missed frame, and no freeze.
