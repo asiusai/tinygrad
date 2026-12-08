@@ -1,6 +1,7 @@
 # openpilot models on the Hexagon DSP
 
 The small driving model and the driver monitoring model of openpilot run on the Hexagon v68 DSP (NPU) of a Qualcomm QCS6490, for example on a Radxa Dragon Q6A.
+[`big/`](big) has the big driving model.
 One DSP program does it. It uses no QNN and no Qualcomm user libraries: only the FastRPC driver of mainline Linux.
 The models are the stock ONNX files. They are not trained again. Their weights become 16-bit integers.
 

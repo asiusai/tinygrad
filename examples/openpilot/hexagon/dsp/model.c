@@ -20,6 +20,10 @@ struct WeightStream {
 };
 static struct WeightStream ws;
 
+#ifdef SHARED                                            // the program of the big model owns the engine
+extern int shared_engine(unsigned *grant, void **vtcm);
+static int open_engine(void) { return shared_engine(&S.grant, (void **)&S.vtcm); }
+#else
 static int open_engine(void) {
   HAP_power_request_t r = {0};
   S.power = HAP_utils_create_context();
@@ -41,6 +45,8 @@ static int open_engine(void) {
   S.vtcm = base;
   return base && size >= VTCM ? 0 : 3;
 }
+
+#endif
 
 // ***** worker threads *****
 // The threads live for one call. They wait in a short pause loop between layers.
@@ -377,6 +383,9 @@ static int prepare(void) {                              // all parts of the mode
   return 0;
 }
 static void close_engine(void) {
+#ifdef SHARED
+  S.grant = 0; return;
+#endif
   if (S.grant) HAP_compute_res_release(S.grant);
   if (S.power) { HAP_power_destroy(S.power); HAP_utils_destroy_context(S.power); }
   S.grant = 0; S.power = 0;
@@ -436,6 +445,9 @@ static __attribute__((noinline)) int invoke(unsigned sc, Arg *a) {
   return 0x8000040e;
 }
 
+#ifdef SHARED
+int small_invoke(unsigned sc, Arg *a) { return invoke(sc, a); }
+#else
 // The compiler can use vector instructions in every function. Lock the vector unit before any of them runs.
 __attribute__((noinline)) int model_invoke(Handle h, unsigned sc, Arg *a) {
   (void)h;
@@ -443,3 +455,4 @@ __attribute__((noinline)) int model_invoke(Handle h, unsigned sc, Arg *a) {
   if (!rc) { rc = invoke(sc, a); qurt_hvx_unlock(); }
   return rc;
 }
+#endif
