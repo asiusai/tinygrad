@@ -6,7 +6,7 @@ The models are the stock ONNX files. They are not trained again. Their weights b
 
 | | GPU (stock openpilot) | NPU |
 | --- | --- | --- |
-| Driving model, time per frame | 28 ms | 11 ms |
+| Driving model, time per frame | 28 ms | 10 ms |
 | Driver monitoring model, time per frame | 13 ms | 4.9 ms |
 | Power of both models at 20 Hz, over idle | 2.4 W | 0.6 W |
 | Driving, error of all outputs against full precision | 0.31 % | 0.09 % |
@@ -60,8 +60,12 @@ A change in the source, even in a comment, can change the order of the instructi
 - A channel keeps a part of the largest range in its layer, because quiet channels can wake up on other roads. The corrections remove the mean error of each layer in order.
 - Depthwise layers use `vdmpy` on halfword pairs. Adjacent halfwords are adjacent sites of one channel.
 - A 3 x 3 filter on HMX is a pointwise layer on 9 shifted copies of its input. Put the filter position before the channel in the weights: each copy is then one shuffle.
+- The first layer of the driving model: both vector threads make the shifted copies of the next rows while HMX works on the current row.
+- The pointwise layers of the driving model read their weights from 96 KB slots at the top of VTCM. DMA fills the slots in layer order while the layers before them run.
+  Later stages have smaller tensors, so their slots reach further down. The load finds the chunks with a pass through the layers that only reads the model.
 - Policy networks: single-precision vectors between matrix products. Each row of a matrix product has its own 16-bit input scale. Two HMX stores return the exact sum of the high weight bytes, and a third store the sum of the low bytes.
 - The policy reads 57 MB of weights per frame. DMA copies them in order to three 512 KB slots of VTCM (fast DSP memory) while HMX works.
+  It waits for DMA most of the time. Both vector threads take the heads of the attention and the channels of the vision head, so that DMA stops for a shorter time.
 - Driver monitoring: the DSP scales the camera image. The transform has no rotation, so each line and each column has one source. The first layer sees 12 x 12 pixels every 8 pixels.
 - Both models need all of VTCM. `hexagond` runs one call at a time, and the driving model goes first.
 

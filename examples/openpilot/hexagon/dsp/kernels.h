@@ -28,12 +28,13 @@ static inline __attribute__((always_inline)) void hmx_dot(const void *act, const
 // Pointwise layer with 16-bit weights. weights: per output tile, the high bytes of all input tiles, then the low bytes. Both start at a 2 KB boundary.
 #define EVEN(n) (((n) + 1) & ~1)
 // bias: per output tile, 64 words for the high pass and 64 words for the low pass. low: one tile of scratch. All in VTCM.
-// skip: an optional tensor of the output shape to add.
-static __attribute__((noinline)) void pointwise(const V *act, const uint8_t *weights, const uint32_t *bias, const V *skip, V *out, V *low, int tiles, int in_tiles, int out_tiles) {
+// skip: an optional tensor of the output shape to add. Only the output tiles first..last-1: weights starts with those of tile first.
+static __attribute__((noinline)) void pointwise_tiles(const V *act, const uint8_t *weights, const uint32_t *bias, const V *skip, V *out, V *low,
+                                                      int tiles, int in_tiles, int out_tiles, int first, int last) {
   const unsigned limit = in_tiles * 2048 - 1, plane = EVEN(in_tiles) * 1024;
   const V sign = SIGN;
-  for (int n = 0; n < out_tiles; n++) {
-    const uint8_t *w = weights + n * plane * 2;
+  for (int n = first; n < last; n++) {
+    const uint8_t *w = weights + (n - first) * plane * 2;
     for (int t = 0; t < tiles; t++) {
       const V *a = act + t * in_tiles * 16;
       V *y = out + (t * out_tiles + n) * 16;
@@ -50,6 +51,10 @@ static __attribute__((noinline)) void pointwise(const V *act, const uint8_t *wei
       }
     }
   }
+}
+
+static void pointwise(const V *act, const uint8_t *weights, const uint32_t *bias, const V *skip, V *out, V *low, int tiles, int in_tiles, int out_tiles) {
+  pointwise_tiles(act, weights, bias, skip, out, low, tiles, in_tiles, out_tiles, 0, out_tiles);
 }
 
 // gelu(x) = max(x, 0) - h(|x|). Input code 32768 is zero. The output step is half of the input step of the channel.

@@ -36,17 +36,18 @@ static void pair_encoder(const float *x, float *y) {
   rectify(t, 16, silu);
   matrix((float *)wide, y, 1, 512, 512);
 }
-static void attention(Row *x) {
-  static float q[TOKENS][FEATURE] __attribute__((aligned(128)));
-  normalize((const V *)x, (V *)small, TOKENS, 16, take_params(1024));
-  matrix((float *)small, (float *)wide, TOKENS, 512, 1536);
-  // wide: per token 512 queries, 512 keys, 512 values, as 8 heads of 64
-  const V *qn = take_params(128), *kn = take_params(128);
-  for (int i = 0; i < TOKENS; i++) for (int h = 0; h < 8; h++) {
+// One head of all tokens. Both vector threads take heads.
+typedef void (*Work)(int worker, int index);
+static void together(Work fn, int count);
+static float queries[TOKENS][FEATURE] __attribute__((aligned(128)));
+static const V *query_norm, *key_norm;
+static void head_part(int worker, int h) {
+  (void)worker;
+  for (int i = 0; i < TOKENS; i++) {
     V *a = (V *)(wide[i] + h * 64), *b = (V *)(wide[i] + 512 + h * 64);
-    normalize(a, a, 1, 2, qn); normalize(b, b, 1, 2, kn);
+    normalize(a, a, 1, 2, query_norm); normalize(b, b, 1, 2, key_norm);
   }
-  for (int i = 0; i < TOKENS; i++) for (int h = 0; h < 8; h++) {
+  for (int i = 0; i < TOKENS; i++) {
     const V *a = (const V *)(wide[i] + h * 64);
     float s[TOKENS], top = -1e30f, sum = 0;
     for (int j = 0; j <= i; j++) {
@@ -60,9 +61,16 @@ static void attention(Row *x) {
       const V *v = (const V *)(wide[j] + 1024 + h * 64), g = F(s[j] / sum);
       v0 = Q6_Vqf32_vadd_Vqf32Vqf32(v0, Q6_Vqf32_vmpy_VsfVsf(v[0], g)); v1 = Q6_Vqf32_vadd_Vqf32Vqf32(v1, Q6_Vqf32_vmpy_VsfVsf(v[1], g));
     }
-    ((V *)(q[i] + h * 64))[0] = SF(v0); ((V *)(q[i] + h * 64))[1] = SF(v1);
+    ((V *)(queries[i] + h * 64))[0] = SF(v0); ((V *)(queries[i] + h * 64))[1] = SF(v1);
   }
-  matrix((float *)q, (float *)small, TOKENS, 512, 512);
+}
+static void attention(Row *x) {
+  normalize((const V *)x, (V *)small, TOKENS, 16, take_params(1024));
+  matrix((float *)small, (float *)wide, TOKENS, 512, 1536);
+  // wide: per token 512 queries, 512 keys, 512 values, as 8 heads of 64
+  query_norm = take_params(128); key_norm = take_params(128);
+  together(head_part, 8);
+  matrix((float *)queries, (float *)small, TOKENS, 512, 512);
   add((float *)x, (float *)small, TOKENS, 0);
 }
 // Features of 9 frames, four steps apart, to the state of the newest token.
@@ -76,13 +84,18 @@ static const float *temporal(Row *cache, int layers, const float *traffic, const
     for (int i = 0; i < 16; i++) ((V *)x[t])[i] = addf(c[i], position[t * 16 + i]);
   }
   // Desire: the maximum over groups of four frames, 25 groups per token.
-  static float groups[33][8], d[TOKENS + 1][256] __attribute__((aligned(128)));
+  static float groups[33][8] __attribute__((aligned(128))), d[TOKENS + 1][256] __attribute__((aligned(128)));
   for (int g = 0; g < 33; g++) for (int k = 0; k < 8; k++) {
     float m = history.desire[g * 4][k];
     for (int i = 1; i < 4; i++) if (history.desire[g * 4 + i][k] > m) m = history.desire[g * 4 + i][k];
     groups[g][k] = m;
   }
-  for (int t = 0; t < TOKENS; t++) for (int i = 0; i < 200; i++) d[t][i] = groups[t + i / 8][i % 8];
+  // Token t sees groups t..t+24: 200 values from groups[t]. The other 56 inputs stay zero.
+  for (int t = 0; t < TOKENS; t++) {
+    const HVX_UVector *g = (const HVX_UVector *)groups[t];
+    for (int i = 0; i < 6; i++) ((V *)d[t])[i] = g[i];
+    for (int i = 192; i < 200; i++) d[t][i] = groups[t][i];
+  }
   matrix((float *)d, (float *)wide, TOKENS, 256, 512);
   rectify((V *)wide, TOKENS * 16, silu);
   matrix((float *)wide, (float *)small, TOKENS, 512, 512);
@@ -94,29 +107,37 @@ static const float *temporal(Row *cache, int layers, const float *traffic, const
 }
 static void put(int at, const float *x, int n, const float *scale) { for (int i = 0; i < n; i++) result[at + i] = scale ? x[i] * scale[i] : x[i]; }
 
+// The vision head: both vector threads take groups of 32 channels.
+static struct { const V *codes, *steps; float *mean, *gate; } head;
+static void head_mean_part(int worker, int c) {
+  const V *codes = head.codes, low = Q6_V_vsplat_R(0xffff);
+  V s = Q6_V_vzero();
+  for (int i = 0; i < 16; i++) { V v = codes[c * 16 + i]; s = Q6_Vw_vadd_VwVw(s, Q6_Vw_vadd_VwVw(Q6_V_vand_VV(v, low), Q6_Vuw_vlsr_VuwR(v, 16))); }
+  ((V *)head.mean)[c] = mulf(mulf(to_float(Q6_Vw_vsub_VwVw(s, Q6_V_vsplat_R(32 * 32768))), head.steps[c]), F(1.0f / 32));
+  (void)worker;
+}
+static void head_gelu_part(int worker, int c) {
+  const V *codes = head.codes, center = Q6_V_vsplat_R(32768), low = Q6_V_vsplat_R(0xffff);
+  const V g = mulf(((V *)head.gate)[c], head.steps[c]); V s = Q6_V_vzero();
+  for (int i = 0; i < 16; i++) {
+    V v = codes[c * 16 + i], x[2];
+    x[0] = mulf(to_float(Q6_Vw_vsub_VwVw(Q6_V_vand_VV(v, low), center)), g); x[1] = mulf(to_float(Q6_Vw_vsub_VwVw(Q6_Vuw_vlsr_VuwR(v, 16), center)), g);
+    rectify(x, 2, gelu_erf);
+    s = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vadd_Vqf32Vsf(s, x[0]), x[1]);
+  }
+  ((V *)head.mean)[c] = mulf(SF(s), F(1.0f / 32));
+  (void)worker;
+}
 // codes: the last vision tensor, 1024 channels on 32 sites. steps: value per code.
 static void vision_head(const V *codes) {
   static float mean[1024] __attribute__((aligned(128))), gate[1024] __attribute__((aligned(128))), hidden[64] __attribute__((aligned(128)));
-  const V *steps = take_params(1024), center = Q6_V_vsplat_R(32768), low = Q6_V_vsplat_R(0xffff);
-  for (int c = 0; c < 32; c++) {
-    V s = Q6_V_vzero();
-    for (int i = 0; i < 16; i++) { V v = codes[c * 16 + i]; s = Q6_Vw_vadd_VwVw(s, Q6_Vw_vadd_VwVw(Q6_V_vand_VV(v, low), Q6_Vuw_vlsr_VuwR(v, 16))); }
-    ((V *)mean)[c] = mulf(mulf(to_float(Q6_Vw_vsub_VwVw(s, Q6_V_vsplat_R(32 * 32768))), steps[c]), F(1.0f / 32));
-  }
+  head.codes = codes; head.steps = take_params(1024); head.mean = mean; head.gate = gate;
+  together(head_mean_part, 32);
   matrix(mean, hidden, 1, 1024, 64);
   for (int i = 0; i < 2; i++) ((V *)hidden)[i] = POSITIVE(((V *)hidden)[i]);
   matrix(hidden, gate, 1, 64, 1024);
   sigmoid((V *)gate, 32, logistic);
-  for (int c = 0; c < 32; c++) {
-    const V g = mulf(((V *)gate)[c], steps[c]); V s = Q6_V_vzero();
-    for (int i = 0; i < 16; i++) {
-      V v = codes[c * 16 + i], x[2];
-      x[0] = mulf(to_float(Q6_Vw_vsub_VwVw(Q6_V_vand_VV(v, low), center)), g); x[1] = mulf(to_float(Q6_Vw_vsub_VwVw(Q6_Vuw_vlsr_VuwR(v, 16), center)), g);
-      rectify(x, 2, gelu_erf);
-      s = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vadd_Vqf32Vsf(s, x[0]), x[1]);
-    }
-    ((V *)mean)[c] = mulf(SF(s), F(1.0f / 32));
-  }
+  together(head_gelu_part, 32);
   matrix(mean, feature, 1, 1024, 512);
 }
 static void policy(const float *desire, const float *traffic, const float *action_t) {

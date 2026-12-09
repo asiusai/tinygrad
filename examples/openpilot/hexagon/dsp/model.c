@@ -12,6 +12,14 @@ extern void free(void *);
 enum { CAMERA = 2 * 6 * 128 * 256, VTCM = 2 << 20 };
 static struct { uint8_t *model, *vision; unsigned size, loaded, grant; void *power; V *vtcm; const float *params; const uint32_t *sizes; const uint8_t *chunks; int count, at; uint8_t *frames[5]; } S;
 
+// The weight stream of the driving vision, see spw()
+enum { WSLOT = 768, WCHUNKS = 192, WRING = 32 };   // vectors of a slot: the weights of one output tile of the widest layer
+struct WeightStream {
+  const V *src[WCHUNKS]; unsigned bytes[WCHUNKS]; int count, planning;    // the chunks of one frame. The load finds them
+  int queued, used, slots; V *place[WRING]; Dma d[WRING] __attribute__((aligned(64))); Dma *tail;
+};
+static struct WeightStream ws;
+
 static int open_engine(void) {
   HAP_power_request_t r = {0};
   S.power = HAP_utils_create_context();
@@ -39,7 +47,6 @@ static int open_engine(void) {
 enum { WORKERS = 2 };      // QCS6490 has two vector contexts. A third thread waits for one forever.
 typedef unsigned Thread;
 extern int pthread_create(Thread *, const void *, void *(*)(void *), void *), pthread_join(Thread, void **);
-typedef void (*Work)(int worker, int index);
 static struct { Work fn; int count, next, busy, round, stop; Thread thread[WORKERS]; } team;
 #define LOAD(x) __atomic_load_n(&(x), __ATOMIC_ACQUIRE)
 static void take(int worker) { for (int i; (i = __atomic_fetch_add(&team.next, 1, __ATOMIC_ACQ_REL)) < team.count;) team.fn(worker, i); }
@@ -67,7 +74,12 @@ static void team_stop(void) {
   team.stop = 1; __atomic_fetch_add(&team.round, 1, __ATOMIC_ACQ_REL);
   for (int i = 1; i < WORKERS; i++) pthread_join(team.thread[i], 0);
 }
+static void start(Work fn) {                    // the other threads run fn once each. settle() waits for them
+  team.fn = fn; team.count = WORKERS - 1; team.next = 0; team.busy = WORKERS - 1;
+  __atomic_fetch_add(&team.round, 1, __ATOMIC_ACQ_REL);
+}
 static void together(Work fn, int count) {
+  if (ws.planning) return;
   team.fn = fn; team.count = count; team.next = 0; team.busy = WORKERS - 1;
   __atomic_fetch_add(&team.round, 1, __ATOMIC_ACQ_REL);
   take(0); settle();
@@ -97,8 +109,45 @@ static __attribute__((noinline)) void pw(const V *in, const V *skip, V *out, int
   load(aligned, w, size); load(words, bias, out_tiles * 4);
   pointwise(in, (const uint8_t *)aligned, (const uint32_t *)words, skip, out, scratch, tiles, in_tiles, out_tiles);
 }
+// ***** weight stream of the driving vision *****
+// Its pointwise layers read their weights from slots at the top of VTCM. DMA fills the slots in layer order while the layers before them run.
+// A chunk has the weights of whole output tiles. The tensors of later stages are smaller: their slots reach further down.
+static void ws_queue(V *slot) {
+  if (ws.queued == ws.count) return;
+  const int i = ws.queued++;
+  volatile Dma *d = &ws.d[i % WRING];
+  ws.place[i % WRING] = slot;
+  d->next = 0; d->control = ws.bytes[i] | 1u << 29; d->src = (uint32_t)(uintptr_t)ws.src[i]; d->dst = (uint32_t)(uintptr_t)slot;
+  __asm__ volatile("{ release(%0):st }" : : "r"(d) : "memory");
+  if (!ws.tail) __asm__ volatile("dmstart(%0)" : : "r"(d) : "memory");
+  else __asm__ volatile("dmlink(%0,%1)" : : "r"(ws.tail), "r"(d) : "memory");
+  ws.tail = (Dma *)d;
+}
+static void ws_grow(const V *bottom) {           // add the free slots above bottom
+  if (ws.planning) return;
+  for (V *slot; (slot = S.vtcm + VTCM / 128 - (ws.slots + 1) * WSLOT) >= bottom; ws.slots++) ws_queue(slot);
+}
+static void ws_arrive(int i) { volatile Dma *d = &ws.d[i % WRING]; unsigned s; while (!(d->control >> 31)) __asm__ volatile("%0=dmpoll" : "=r"(s) : : "memory"); }
+static void ws_drain(void) { for (int i = ws.used; i < ws.queued; i++) ws_arrive(i); }
+static __attribute__((noinline)) void spw(const V *in, const V *skip, V *out, int tiles, int in_tiles, int out_tiles) {
+  const int plane = EVEN(in_tiles) * 1024, per = WSLOT * 128 / (2 * plane);
+  const V *bias = section(out_tiles * 4), *w = section(EVEN(in_tiles) * out_tiles * 16);
+  if (ws.planning) {
+    for (int n = 0; n < out_tiles && ws.count < WCHUNKS; n += per)
+      ws.src[ws.count] = w + n * plane * 2 / 128, ws.bytes[ws.count++] = (out_tiles - n < per ? out_tiles - n : per) * plane * 2;
+    return;
+  }
+  V *words = (V *)(((uintptr_t)weights + 2047) & ~2047u);
+  load(words, bias, out_tiles * 4);
+  for (int n = 0; n < out_tiles; n += per) {
+    ws_arrive(ws.used);
+    pointwise_tiles(in, (const uint8_t *)ws.place[ws.used % WRING], (const uint32_t *)words, skip, out, scratch, tiles, in_tiles, out_tiles, n, n + per < out_tiles ? n + per : out_tiles);
+    __asm__ volatile("{ syncht }" : : : "memory");
+    ws_queue(ws.place[ws.used++ % WRING]);      // the next chunk goes to the free slot
+  }
+}
 // Copy layer parameters to VTCM. The kernels read them in their inner loops.
-static const V *local(int vectors, int at) { const V *s = section(vectors); load(weights + at, s, vectors); return weights + at; }
+static const V *local(int vectors, int at) { const V *s = section(vectors); if (!ws.planning) load(weights + at, s, vectors); return weights + at; }
 static struct { const V *in, *weights; V *out; const void *channels; int height, width, tiles, channel_tiles, taps, times; } job;
 static void gelu_part(int worker, int c) { gelu(job.in, job.out, table, job.channels, job.tiles, job.channel_tiles, c, c + 1); (void)worker; }
 static void activate(V *x, int tiles, int channel_tiles) {
@@ -158,8 +207,9 @@ static void dw2(const V *in, V *out, int height, int width, int channel_tiles, i
 // One output row of the first 3x3 convolution: 4 tiles of 32 sites, 8 x 32 inputs (216 used), k = channel * 9 + dy * 3 + dx. Code = pixel << 8.
 // Outside of the image the pixel is 127.5.
 static V above[8], left[8];
-static __attribute__((noinline)) void columns3x3(const uint8_t *const planes[24], int y, V *out) {
-  static V rows[256];                       // DSP threads have small stacks
+static __attribute__((noinline)) void columns3x3(const uint8_t *const planes[24], int y, V *out, int worker) {
+  static V buffers[WORKERS][256 + 64];      // DSP threads have small stacks
+  V *rows = buffers[worker];
   const V none = Q6_V_vzero(), outside = Q6_Vb_vsplat_R(127);
   for (int c = 0; c < 24; c++) for (int dy = 0; dy < 3; dy++) {
     const int iy = 2 * y + dy - 1;
@@ -172,7 +222,7 @@ static __attribute__((noinline)) void columns3x3(const uint8_t *const planes[24]
   for (int i = 216; i < 256; i++) rows[i] = none;
   for (int t = 0; t < 8; t++) {
     // Transpose 32 inputs x 128 sites. Never use memcpy here: scalar reads of data that HVX wrote are slow.
-    static V first_half[32], second_half[32];
+    V *first_half = rows + 256, *second_half = first_half + 32;
     const V *a = rows + t * 32;
     V *b = first_half;
     for (int stage = 0; stage < 5; stage++) {
@@ -201,13 +251,35 @@ static void pad_masks(void) {
   }
 }
 
+// The first layer: 64 rows, each with 64 KB of columns. Three slots: one below the images, two above them.
+enum { STEM_ROWS = 64, STEM_SLOTS = 3 };
+static struct { const uint8_t *const *images; const uint8_t *planes[24]; V *slot[STEM_SLOTS]; int next, used, ready[STEM_ROWS]; } stem;
+static void copy_plane(int worker, int i) { load((V *)stem.planes[i], (const V *)stem.images[i], 256); (void)worker; }
+static int claim_row(void) {                   // the next row if its slot is free, or -1
+  for (int r = LOAD(stem.next); r < STEM_ROWS && r < LOAD(stem.used) + STEM_SLOTS;)
+    if (__atomic_compare_exchange_n(&stem.next, &r, r + 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return r;
+  return -1;
+}
+static void build_row(int worker, int r) {
+  columns3x3(stem.planes, r, stem.slot[r % STEM_SLOTS], worker);
+  __asm__ volatile("{ syncht }" : : : "memory");
+  __atomic_store_n(&stem.ready[r], 1, __ATOMIC_RELEASE);
+}
+static void stem_part(int worker, int index) {   // the other thread: columns until all rows are taken
+  (void)index;
+  while (LOAD(stem.next) < STEM_ROWS) {
+    const int r = claim_row();
+    if (r >= 0) build_row(worker, r); else __asm__ volatile("{ pause(#8) }");
+  }
+}
+
 static Handle clock0; static unsigned *timing; static int timed;
 static void mark(void) { __asm__ volatile("{ syncht }"); if (timing && timed < 96) timing[timed++] = HAP_perf_get_time_us() - clock0; }
 
 // stop: return the tensor after this many steps, for tests. Returns its address and size.
 static __attribute__((noinline)) V *vision(const uint8_t *const planes[24], int stop, int *vectors) {
   int step = 0;
-#define STEP(tensor, count) do { mark(); if (++step == stop) { *vectors = (count); return tensor; } } while (0)
+#define STEP(tensor, count) do { mark(); if (++step == stop) { ws_drain(); *vectors = (count); return tensor; } } while (0)
   cursor = S.vision;
   { const V *t = section(3); static V copy[3]; for (int i = 0; i < 3; i++) copy[i] = t[i]; table = copy; }
   // Stem. The first layer has 64 x 128 sites. Its output needs 1 MB.
@@ -216,21 +288,35 @@ static __attribute__((noinline)) V *vision(const uint8_t *const planes[24], int 
   scratch = columns + 4 * 8 * 16;
   { const V *bias = section(2 * 4), *w = section(8 * 2 * 16);
     V *wv = scratch + 16 + 128, *bv = wv + 8 * 2 * 16;
+    if (!ws.planning) {
     load(wv, w, 8 * 2 * 16); load(bv, bias, 8);
     // Each output row reads 72 image rows. Copy the images to VTCM first.
-    const uint8_t *local[24];
-    for (int i = 0; i < 24; i++) { V *p = S.vtcm + 9216 + i * 256; load(p, (const V *)planes[i], 256); local[i] = (const uint8_t *)p; }
-    for (int y = 0; y < 64; y++) {
-      columns3x3(local, y, columns);
-      pointwise(columns, (const uint8_t *)wv, (const uint32_t *)bv, 0, x + y * 4 * 2 * 16, scratch, 4, 8, 2);
-    } }
-  weights = S.vtcm + 15360;
+    for (int i = 0; i < 24; i++) stem.planes[i] = (const uint8_t *)(S.vtcm + 9216 + i * 256);
+    stem.images = planes;
+    together(copy_plane, 24);
+    // Both threads make the columns of the next rows. The main thread runs the matrix engine on each row in order.
+    stem.slot[0] = columns; stem.slot[1] = S.vtcm + 15360; stem.slot[2] = S.vtcm + 15872;
+    stem.next = stem.used = 0; for (int y = 0; y < STEM_ROWS; y++) stem.ready[y] = 0;
+    start(stem_part);
+    for (int y = 0; y < STEM_ROWS; y++) {
+      while (!LOAD(stem.ready[y])) {
+        const int r = claim_row();
+        if (r >= 0) build_row(0, r); else __asm__ volatile("{ pause(#8) }");
+      }
+      pointwise(stem.slot[y % STEM_SLOTS], (const uint8_t *)wv, (const uint32_t *)bv, 0, x + y * 4 * 2 * 16, scratch, 4, 8, 2);
+      __asm__ volatile("{ syncht }" : : : "memory");
+      __atomic_store_n(&stem.used, y + 1, __ATOMIC_RELEASE);      // the slot of this row is free
+    }
+    settle(); } }
+  // The images are free now. The weight stream starts above the parameters of the first stage.
+  scratch = x + 12288; weights = scratch + SCRATCH;
+  ws.queued = ws.used = ws.slots = 0; ws.tail = 0;
+  ws_grow(weights + 59 * 2);
   STEP(x, 8192); activate(x, 256, 2); STEP(x, 8192);
   V *a = x + 8192, *b = a + 2048;
   dw2(x, a, 64, 128, 2, 1, 3); STEP(a, 2048); activate(a, 64, 2); STEP(a, 2048);
-  scratch = b + 2048;
-  pw(a, 0, b, 64, 2, 2); STEP(b, 2048); activate(b, 64, 2); STEP(b, 2048);
-  for (int i = 0; i < 2048; i++) S.vtcm[i] = b[i];
+  spw(a, 0, b, 64, 2, 2); STEP(b, 2048); activate(b, 64, 2); STEP(b, 2048);
+  if (!ws.planning) for (int i = 0; i < 2048; i++) S.vtcm[i] = b[i];
   // Stages: x, skip, wide: one tensor each. hidden: three times the channels.
   int height = 32, width = 64, channels = 2;
   static const int blocks[4] = {2, 2, 6, 2};
@@ -238,12 +324,13 @@ static __attribute__((noinline)) V *vision(const uint8_t *const planes[24], int 
     int tensor = height * width * channels / 2;
     V *skip = S.vtcm + tensor, *wide_ = skip + tensor, *hidden = wide_ + tensor;
     scratch = hidden + 3 * tensor; weights = scratch + SCRATCH;
+    ws_grow(weights + 59 * channels);             // the largest parameters of this stage: a 7 x 7 filter
     x = S.vtcm;
     if (s) {
       // The previous stage left its output (twice the size) at the bottom.
       V *out = S.vtcm + 4 * tensor; scratch = out + 2 * tensor; weights = scratch + SCRATCH;
       dw2(x, out, height * 2, width * 2, channels / 2, 2, 7); STEP(out, tensor);
-      pw(out, 0, x, height * width / 32, channels, channels); STEP(x, tensor);
+      spw(out, 0, x, height * width / 32, channels, channels); STEP(x, tensor);
       activate(x, height * width / 32, channels); STEP(x, tensor);
       scratch = hidden + 3 * tensor; weights = scratch + SCRATCH;
     }
@@ -251,13 +338,13 @@ static __attribute__((noinline)) V *vision(const uint8_t *const planes[24], int 
     for (int i = 0; i < blocks[s]; i++) {
       dw(x, skip, height, width, channels, 1, 3); STEP(skip, tensor);
       dw(skip, wide_, height, width, channels, 1, 7); STEP(wide_, tensor);
-      pw(wide_, 0, hidden, tiles, channels, channels * 3); STEP(hidden, 3 * tensor);
+      spw(wide_, 0, hidden, tiles, channels, channels * 3); STEP(hidden, 3 * tensor);
       activate(hidden, tiles, channels * 3); STEP(hidden, 3 * tensor);
-      pw(hidden, skip, x, tiles, channels * 3, channels); STEP(x, tensor);
+      spw(hidden, skip, x, tiles, channels * 3, channels); STEP(x, tensor);
     }
     height /= 2; width /= 2; channels *= 2;
   }
-  // 1024 channels on 4 x 8 sites, in the part of VTCM that the weight stream does not use
+  // 1024 channels on 4 x 8 sites, in the part of VTCM that the weight stream of the policy does not use. The vision stream is complete.
   V *last = S.vtcm + 15360;
   dw(x, last, 4, 8, 16, 2, 3); STEP(last, 512);
   *vectors = 512;
@@ -279,6 +366,12 @@ static int prepare(void) {                              // all parts of the mode
   S.chunks = p;
   // DMA reads DDR behind the caches.
   for (uint8_t *q = p; q < S.model + S.size; q += 32) __asm__ volatile("dccleaninva(%0)" : : "r"(q) : "memory");
+  for (uint8_t *q = S.vision; q < S.vision + h[1]; q += 32) __asm__ volatile("dccleaninva(%0)" : : "r"(q) : "memory");
+  // Find the chunks of the vision weight stream.
+  int vectors; timing = 0; ws.count = 0; ws.planning = 1;
+  vision(0, 0, &vectors);
+  ws.planning = 0;
+  if (ws.count == WCHUNKS) return 8;
   for (int i = 0; i < 5; i++) if (!(S.frames[i] = memalign(4096, CAMERA))) return 4;
   pad_masks();
   return 0;
@@ -328,7 +421,6 @@ static __attribute__((noinline)) int invoke(unsigned sc, Arg *a) {
     clock0 = HAP_perf_get_time_us();
     team_start();
     V *r = vision(planes, stop, &vectors);
-    team_stop(); mark();
     if (!stop) {
       params = S.params; engine = S.vtcm + 12288 + 1024; stream.vtcm = (uint8_t *)S.vtcm;
       stream_start(S.chunks, S.sizes, S.count);
@@ -336,6 +428,7 @@ static __attribute__((noinline)) int invoke(unsigned sc, Arg *a) {
       policy(controls, controls + 8, controls + 10); mark();
       r = (V *)result; vectors = OUTPUTS * 4 / 128 + 1; S.at = (S.at + 1) % 5;
     }
+    team_stop(); mark();
     HAP_compute_res_hmx_unlock(S.grant);
     const unsigned n = vectors * 128 < a[2].b.n ? vectors * 128 : a[2].b.n; memcpy(a[2].b.p, r, n);
     return stop || stream.used == stream.count ? 0 : 5;
