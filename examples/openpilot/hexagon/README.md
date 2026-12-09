@@ -10,10 +10,11 @@ The models are the stock ONNX files. They are not trained again. Their weights b
 | Driving model, time per frame | 28 ms | 6.6 ms |
 | Driver monitoring model, time per frame | 13 ms | 3.7 ms |
 | Power of both models at 20 Hz, over idle | 2.4 W | 0.6 W |
-| Driving, error of all outputs against full precision | 0.18 % | 0.11 % |
+| Driving, error of all outputs against full precision | 0.24 % | 0.13 % |
 | Driver monitoring, error of all outputs against full precision | 0.38 % | 0.09 % |
 
 Results of `check_npu.py` on a Dragon: both models together at 20 Hz in modeld, and 1,200 frames of 6 Dragon drives for each model that the calibration did not see.
+The images have the camera calibration of each drive, as in the car.
 The power is from the version of 8 December 2026, measured with a Panda.
 The driving model has steered a car. Driver monitoring was only tested with recorded drives and simulated cameras.
 
@@ -37,6 +38,8 @@ openpilot's `hexagond` owns the DSP session. modeld and dmonitoringmodeld connec
 A calibration file belongs to one ONNX file. The build stops with an error for any other file. Make the conversion for each new model in the same change that adds its ONNX file:
 
 1. Export camera images from one segment of each of 50 or more drives, with day, night and different roads. Use drives of the cameras that run the model. Keep some drives for step 5.
+   The segments need their logs: the images get the camera calibration of each drive, as modeld does. With one typical calibration for all drives,
+   the ranges fit images that the car never sees: on Dragon drives the error rose from 0.13 % to 0.36 %.
 
    ```bash
    python3 -m openpilot.selfdrive.modeld.check_npu --export IMAGES --model driving SEGMENT...
