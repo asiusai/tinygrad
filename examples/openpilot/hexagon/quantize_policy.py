@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-"""8-bit weights for the policy of the driving model: quantize_policy.py MODEL.onnx CALIBRATION.npz DRIVES...
+"""8-bit weights for the policy of the driving model: quantize_policy.py MODEL.onnx CALIBRATION.npz DRIVES... --test DRIVES...
 compile_npu.EIGHT_BIT selects the matrices. GPTQ chooses the rounding of each weight from the covariance of the inputs of its matrix on recorded
-drives, and each row takes the scale with the smallest error. The tool adds the weights and their scales to the calibration file, and prints
-the error of all outputs on the test drives against the original weights.
+drives, each row takes the scale with the smallest error, and the bias takes the mean error. The tool adds the weights, their scales and the
+bias corrections to the calibration file, and prints the error of all outputs on the test drives against the original weights.
 
-DRIVES: .npy files of consecutive frames, (n, 2, 6, 128, 256) planes as modeld makes them. Every seventh file is for the test.
-Needs onnx and onnxruntime.
+DRIVES: the drive files of export_images.py. Needs onnx and onnxruntime.
 """
 import argparse
 import base64
+import multiprocessing
+import os
 import pickle
 import re
 import sys
@@ -22,6 +23,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 import compile_npu as npu
 
 SCALES = (1.0, 0.95, 0.9, 0.85, 0.8, 0.75, 0.7)       # of the largest weight of a row: a smaller one cuts it off, but rounds the others better
+WARM = 36                                             # frames until the policy has its full history
 
 
 def float32(model):
@@ -41,7 +43,7 @@ def float32(model):
   return model
 
 
-def matrices(model, select):
+def matrices(model, select=npu.EIGHT_BIT):
   """{name of compile_npu.py: (node, initializer, True if the initializer is transposed)} of the selected matrix products"""
   inverse = {v: k for k, v in npu.RENAMED.items()}
   inits, found = {i.name for i in model.graph.initializer}, {}
@@ -54,27 +56,71 @@ def matrices(model, select):
   return found
 
 
-def session(model, extra=()):
-  for name in extra:
-    model.graph.output.append(helper.make_tensor_value_info(name, onnx.TensorProto.FLOAT, None))
+# ***** the model on recorded drives, one process per drive *****
+
+SESSIONS: list = []
+
+
+def start(models, extra):
+  """In each worker: a session for each model. extra: tensors of the first model to return too"""
   options = ort.SessionOptions()
-  options.log_severity_level = 3
-  return ort.InferenceSession(model.SerializeToString(), options, providers=['CPUExecutionProvider'])
+  options.log_severity_level, options.intra_op_num_threads, options.inter_op_num_threads = 3, 2, 1
+  options.add_session_config_entry('session.intra_op.allow_spinning', '0')
+  for i, data in enumerate(models):
+    model = onnx.load_from_string(data)
+    for name in extra if i == 0 else ():
+      model.graph.output.append(helper.make_tensor_value_info(name, onnx.TensorProto.FLOAT, None))
+    SESSIONS.append(ort.InferenceSession(model.SerializeToString(), options, providers=['CPUExecutionProvider']))
+  SESSIONS.append(extra)
 
 
-def drive(s, planes, seen=lambda outputs: None):
-  """Run the model over consecutive frames: the outputs of each frame"""
+def drive(s, path, seen=lambda outputs: None):
+  """Run the model over the consecutive frames of a file, with its other inputs: the outputs of each frame after the first ones"""
+  with np.load(path) as data:
+    planes, desire, traffic, delays = (data[k] for k in ('planes', 'desire', 'traffic_convention', 'action_t'))
   shapes, names = {i.name: i.shape for i in s.get_inputs()}, [o.name for o in s.get_outputs()]
   state = {k: np.zeros(v, np.uint8 if k == 'state_img_q' else np.float32) for k, v in shapes.items() if k.startswith('state_')}
   found = []
-  for p in planes:
-    r = dict(zip(names, s.run(None, {'new_img': p, 'desire': np.zeros(8, np.float32), 'traffic_convention': np.array([[1, 0]], np.float32),
-                                      'action_t': np.array([[.3, .5]], np.float32), **state}), strict=True))
+  for i, p in enumerate(planes):
+    r = dict(zip(names, s.run(None, {'new_img': p, 'desire': desire[i], 'traffic_convention': traffic[None], 'action_t': delays[None], **state}), strict=True))
     state = {k.removeprefix('next_'): v for k, v in r.items() if k.startswith('next_')}
-    seen(r)
-    found.append(r['outputs'][0])
+    if i >= WARM:
+      seen(r)
+      found.append(r['outputs'][0])
   return np.array(found, np.float64)
 
+
+def moments(path):
+  """Of each matrix input of one drive: the sum of x x', the sum of x, and the number of rows"""
+  rows: dict[str, list] = {k: [] for k in SESSIONS[-1]}
+  drive(SESSIONS[0], path, lambda r: [v.append(r[k].reshape(-1, r[k].shape[-1])) for k, v in rows.items()])
+  found = {}
+  for k, v in rows.items():
+    x = np.concatenate(v).astype(np.float64)
+    found[k] = [x.T @ x, x.sum(0), len(x)]
+  return found
+
+
+def outputs(path):
+  """The outputs of each model on one drive"""
+  return [drive(s, path) for s in SESSIONS[:-1]]
+
+
+def run(function, models, paths, extra=()):
+  """The results of a function for each drive, in order. One process per two CPUs.
+  Their matrix library gets one thread: with its own threads in each process, the PC only switches between them."""
+  names = ('OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'MKL_NUM_THREADS')
+  before = {k: os.environ.get(k) for k in names}
+  os.environ.update(dict.fromkeys(names, '1'))
+  try:
+    with multiprocessing.get_context('spawn').Pool(max(1, (multiprocessing.cpu_count() - 2) // 2), start, ([m.SerializeToString() for m in models], extra)) as pool:
+      yield from pool.imap(function, paths, 1)
+  finally:
+    for k, v in before.items():
+      os.environ.pop(k) if v is None else os.environ.update({k: v})
+
+
+# ***** rounding *****
 
 def gptq(W, H, step, block=128, damp=.01):
   """W (outputs, inputs), H (inputs, inputs), step per row. Columns in the order of the diagonal of H."""
@@ -98,7 +144,7 @@ def gptq(W, H, step, block=128, damp=.01):
 
 
 def rounded(W, H):
-  """8-bit weights and the step of each row, with the smallest error for the inputs"""
+  """8-bit weights and the step of each row, with the smallest error for inputs with the covariance H"""
   best, steps, errors = None, None, None
   for scale in SCALES:
     step = np.maximum(np.abs(W).max(1), 1e-12) * scale / 127
@@ -112,57 +158,71 @@ def rounded(W, H):
   return best.astype(np.int8), steps.astype(np.float32)
 
 
+def quantize(base, chosen, statistics):
+  """Round the chosen matrices of the model in place. Returns the entries for the calibration file."""
+  inits, found = {i.name: i for i in base.graph.initializer}, {}
+  for name, (node, init, transposed) in chosen.items():
+    w = numpy_helper.to_array(inits[init]).astype(np.float64)
+    W = w.T if transposed else w
+    total, first, count = statistics[node.input[0]]
+    mean = first / count
+    q, step = rounded(W, total / count - np.outer(mean, mean))
+    value = q * step[:, None].astype(np.float64)
+    found[f'q8.{name}'], found[f'step8.{name}'], found[f'bias8.{name}'] = q, step, ((W - value) @ mean).astype(np.float32)
+    inits[init].CopyFrom(numpy_helper.from_array((value.T if transposed else value).astype(np.float32), init))
+    correct(base, node, found[f'bias8.{name}'])
+  return found
+
+
+def correct(model, node, shift):
+  """Add the mean error of a rounded matrix behind its product"""
+  inits = {i.name: i for i in model.graph.initializer}
+  if node.op_type == 'Gemm' and len(node.input) > 2:
+    b = inits[node.input[2]]
+    b.CopyFrom(numpy_helper.from_array(numpy_helper.to_array(b).astype(np.float32) + shift, b.name))
+    return
+  out, raw, name = node.output[0], node.output[0] + '.rounded', node.output[0] + '.shift'
+  node.output[0] = raw
+  model.graph.initializer.append(numpy_helper.from_array(shift, name))
+  model.graph.node.insert(list(model.graph.node).index(node) + 1, helper.make_node('Add', [raw, name], [out]))
+
+
+def report(title, full, have, lateral):
+  e = have - full
+  print(f'{title}: error of all outputs {100 * np.linalg.norm(e) / np.linalg.norm(full):.3f} %, lateral acceleration largest {np.abs(e[:, lateral]).max():.4f} '
+        f'rms {e[:, lateral].std():.4f} m/s^2', flush=True)
+
+
 def main():
   parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
   parser.add_argument('onnx', type=Path)
   parser.add_argument('calibration', type=Path)
   parser.add_argument('drives', nargs='+', type=Path)
-  parser.add_argument('--select', default=npu.EIGHT_BIT, help='regular expression for the names of the matrices')
+  parser.add_argument('--test', nargs='+', type=Path, required=True, help='drives that the calibration did not see')
   args = parser.parse_args()
-  calibration_drives, test_drives = [p for i, p in enumerate(args.drives) if i % 7], args.drives[::7]
   base = float32(onnx.load(args.onnx))
-  inits = {i.name: i for i in base.graph.initializer}
-  chosen = matrices(base, args.select)
+  chosen = matrices(base)
   inputs = sorted({n.input[0] for n, _, _ in chosen.values()})
-  copy = onnx.ModelProto()
-  copy.CopyFrom(base)
-  cache = args.calibration.with_name(args.calibration.stem + '-covariances.npz')
-  H = {}
+  cache, statistics = args.calibration.with_name(args.calibration.stem + '-moments.pkl'), {}
   if cache.is_file():
-    with np.load(cache) as data:
-      H = dict(data)
-  missing = [k for k in inputs if k not in H]
-  if missing:
-    s, found = session(copy, missing), {k: 0. for k in missing}
-
-    def accumulate(r):
-      for k in missing:
-        x = r[k].reshape(-1, r[k].shape[-1]).astype(np.float64)
-        found[k] = found[k] + x.T @ x
-    for path in calibration_drives:
-      drive(s, np.load(path), accumulate)
-    H.update(found)
-    np.savez(cache, **H)
-  print(f'{len(chosen)} matrices, covariances from {len(calibration_drives)} drives', flush=True)
+    statistics = pickle.loads(cache.read_bytes())
+  if missing := [k for k in inputs if k not in statistics]:
+    for found in run(moments, [base], args.drives, missing):
+      for k, f in found.items():
+        statistics[k] = [a + b for a, b in zip(statistics.get(k, (0., 0., 0)), f, strict=True)]
+    cache.write_bytes(pickle.dumps(statistics))
+  print(f'{len(chosen)} matrices, statistics of {len(args.drives)} drives', flush=True)
 
   with np.load(args.calibration) as data:
-    calibration = {k: v for k, v in data.items() if not k.startswith(('q8.', 'step8.'))}
-  for name, (node, init, transposed) in chosen.items():
-    w = numpy_helper.to_array(inits[init]).astype(np.float64)
-    W = w.T if transposed else w
-    q, step = rounded(W, H[node.input[0]])
-    calibration[f'q8.{name}'], calibration[f'step8.{name}'] = q, step
-    value = (q * step[:, None].astype(np.float64)).astype(np.float32)
-    inits[init].CopyFrom(numpy_helper.from_array(value.T if transposed else value, init))
+    calibration = {k: v for k, v in data.items() if not k.startswith(('q8.', 'step8.', 'bias8.'))}
+  original = float32(onnx.load(args.onnx))
+  calibration |= quantize(base, chosen, statistics)
   np.savez_compressed(args.calibration, **calibration)
 
-  original, rounded_model = session(float32(onnx.load(args.onnx))), session(base)
-  full = np.concatenate([drive(original, np.load(p))[4:] for p in test_drives])
-  have = np.concatenate([drive(rounded_model, np.load(p))[4:] for p in test_drives])
-  e, lateral = have - full, pickle.loads(base64.b64decode(npu.read_onnx(args.onnx)[3]['output_slices']))['action'].start
-  weights = sum(numpy_helper.to_array(inits[i]).size for _, i, _ in chosen.values())
-  print(f'{args.calibration}: {weights / 1e6:.2f} M weights with 8 bits. {len(test_drives)} test drives: error of all outputs '
-        f'{100 * np.linalg.norm(e) / np.linalg.norm(full):.3f} %, lateral acceleration largest {np.abs(e[:, lateral]).max():.4f} m/s^2')
+  full, have = (np.concatenate(x) for x in zip(*run(outputs, [original, base], args.test), strict=True))
+  lateral = pickle.loads(base64.b64decode(npu.read_onnx(args.onnx)[3]['output_slices']))['action'].start
+  weights = sum(calibration[f'q8.{name}'].size for name in chosen)
+  report(f'{args.calibration}: {weights / 1e6:.2f} M weights with 8 bits. {len(args.test)} test drives', full, have, lateral)
 
 
 if __name__ == '__main__':

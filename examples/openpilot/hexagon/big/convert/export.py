@@ -1,8 +1,9 @@
-"""Write the integer network for the DSP program: export.py big_driving_tinygrad.pkl big.bin [URL]
+"""Write the integer network for the DSP program: export.py big_driving_tinygrad.pkl FOLDER PINS.json
 
-Needs weights.pt, vision.pt, policy.pt and heads.pt. Writes big.bin, and its description big.json for openpilot. URL: where openpilot finds big.bin."""
+Needs weights.pt, vision.pt, policy.pt and heads.pt. FOLDER gets the model file: upload it to compile_npu.URL.
+PINS.json is openpilot's models/driving_npu/models.json: it gets the address and the hash."""
 
-import hashlib, json, re, sys
+import hashlib, sys
 from pathlib import Path
 import numpy as np
 import torch
@@ -90,17 +91,12 @@ class File:
     head[:, 0], head[:, 1], head[:, 2] = (n(x)[::32] for x in (g.shift, g.limit, g.size))
     self.add(np.concatenate([head.view(np.uint16), halves(n(g.scale)), halves(n(g.zero) + 32768)], 1))
 
-  def write(self, path):
+  def tobytes(self):
     params, table = b''.join(self.params), np.array(self.list + self.second, np.uint32).tobytes()
     h = np.zeros(32, np.uint32)
     h[:8] = 0x31474942, len(params), len(self.list) + len(self.second), self.size, *self.offsets, len(self.second)
-    with open(path, 'wb') as f:
-      f.write(h.tobytes() + params + table + bytes(-len(table) % 128))
-      [f.write(c) for c in self.data]
-    print(
-      path,
-      f'{len(params) / 1e6:.1f} MB parameters, {self.size / 1e6:.1f} MB weights, {sum(s for _, s in self.list) / 1e6:.1f} MB per frame in {len(self.list)} chunks',
-    )
+    print(f'{len(params) / 1e6:.1f} MB parameters, {self.size / 1e6:.1f} MB weights, {sum(s for _, s in self.list) / 1e6:.1f} MB per frame in {len(self.list)} chunks')
+    return b''.join([h.tobytes(), params, table, bytes(-len(table) % 128), *self.data])
 
 
 def vision(f, L):
@@ -227,6 +223,7 @@ def policy(f, P, w, narrow_weights):
 
   def last(names):
     S.matrix(np.concatenate([W(k + '.weight') for k in names]), np.concatenate([W(k + '.bias') for k in names]))
+    S.params.pop()  # the number of weight planes: only the DSP program of the small models reads it
 
   net(p + 'summarizer.mlp1')
   net(p + 'summarizer.mlp2')
@@ -254,7 +251,7 @@ def policy(f, P, w, narrow_weights):
   return offsets
 
 
-def main(source, path, url=''):
+def main(source, folder, pins):
   load = lambda name: torch.load(name, map_location='cpu', weights_only=False)
   V, P = load('vision.pt'), load('policy.pt')
   f = File()
@@ -262,11 +259,9 @@ def main(source, path, url=''):
   if not torch.allclose(V['feature_step'], P['feature_step'], rtol=1e-6):
     raise ValueError('vision.pt and policy.pt do not belong together')
   f.offsets = policy(f, P, load('weights.pt'), load('heads.pt'))
-  f.write(path)
-  source_sha256, model_sha256 = (hashlib.sha256(Path(p).read_bytes()).hexdigest() for p in (source, path))
-  info = {'source_sha256': source_sha256, 'url': url, 'size': Path(path).stat().st_size, 'model_sha256': model_sha256, 'output_slices': SLICES}
-  text = re.sub(r'\[\s+(\d+),\s+(\d+)\s+\]', r'[\1, \2]', json.dumps(info, indent=2))
-  Path(path).with_suffix('.json').write_text(text + '\n')
+  model = f.tobytes()
+  info = {'source_sha256': hashlib.sha256(Path(source).read_bytes()).hexdigest(), 'model_sha256': hashlib.sha256(model).hexdigest(), 'output_slices': SLICES}
+  npu.publish(Path(folder), Path(pins), 'big', model, info)
 
 
 if __name__ == '__main__':

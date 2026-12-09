@@ -78,9 +78,9 @@ static void scale_row(int y) {           // the lines 8y..8y+7. Prefetch the cam
 }
 static void first_layer(const Camera *camera, const uint8_t *image, V *out, V *space) {
   const V *bias = section(4), *w = section(6 * 16);
-  // HMX tiles start at 2 KB boundaries: weights, the scratch tile, input columns.
+  // HMX tiles start at 2 KB boundaries: weights, the scratch tiles, input columns.
   V *wv = (V *)(((uintptr_t)space + 2047) & ~2047u);
-  scratch = wv + 6 * 16; patch.slot[0] = scratch + 16; patch.slot[1] = patch.slot[0] + 6 * 6 * 16;
+  scratch = wv + 6 * 16; patch.slot[0] = scratch + LOW; patch.slot[1] = patch.slot[0] + 6 * 6 * 16;
   V *bv = patch.slot[1] + 6 * 6 * 16; patch.lines = bv + 4;
   load(wv, w, 6 * 16); load(bv, bias, 4);
   patch.camera = camera; patch.image = image;
@@ -124,7 +124,7 @@ static void filter3(const V *in, V *out, int height, int width, int out_tiles, i
   const V *bias = section(out_tiles * 4), *w = section(10 * out_tiles * 16);
   const int tiles = rows * width / 2 / 32;
   V *wv = (V *)(((uintptr_t)space + 2047) & ~2047u);
-  scratch = wv + 10 * out_tiles * 16; filter.columns = scratch + 16;
+  scratch = wv + 10 * out_tiles * 16; filter.columns = scratch + LOW;
   V *bv = filter.columns + tiles * 9 * 16;
   load(wv, w, 10 * out_tiles * 16); load(bv, bias, out_tiles * 4);
   filter.in = in; filter.pad = pad; filter.width = width; filter.rows = rows;

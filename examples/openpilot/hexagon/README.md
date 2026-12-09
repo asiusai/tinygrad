@@ -7,60 +7,91 @@ The models are the stock ONNX files. They are not trained again. Their weights b
 
 | | GPU (stock openpilot) | NPU |
 | --- | --- | --- |
-| Driving model, time per frame | 28 ms | 6.6 ms |
-| Driver monitoring model, time per frame | 13 ms | 3.7 ms |
+| Driving model, time per frame | 28 ms | 6.7 ms |
+| Driver monitoring model, time per frame | 13 ms | 3.5 ms |
 | Power of both models at 20 Hz, over idle | 2.4 W | 0.6 W |
-| Driving, error of all outputs against full precision | 0.24 % | 0.13 % |
-| Driver monitoring, error of all outputs against full precision | 0.38 % | 0.09 % |
+| Driving, error of all outputs against full precision | 0.24 % | 0.07 % |
+| Driver monitoring, error of all outputs against full precision | 0.38 % | 0.08 % |
 
-Results of `check_npu.py` on a Dragon: both models together at 20 Hz in modeld, and 1,200 frames of 6 Dragon drives for each model that the calibration did not see.
-The images have the camera calibration of each drive, as in the car.
+Results of `check_npu.py` on a Dragon: both models together at 20 Hz in modeld, and 1,200 frames of 6 Dragon drives for each model that the conversion did not see.
 The power is from the version of 8 December 2026, measured with a Panda.
+
+The driving model on 79 other test drives with desires, both traffic sides and different delays (`score.py`, 164 frames of each drive):
+
+| Drives | Error of all outputs | Largest error of the lateral acceleration |
+| --- | --- | --- |
+| 4 Dragons, 30 drives | 0.07 to 0.10 % | 0.018 m/s² |
+| comma four, 5 drives | 0.11 % | 0.007 m/s² |
+| comma5k, 30 drives | 0.07 % | 0.010 m/s² |
+| Devices before their first calibration, 14 drives | 0.08 % | 0.009 m/s² |
+
 The driving model has steered a car. Driver monitoring was only tested with recorded drives and simulated cameras.
 
 ## Use
 
-Use [asiusai/openpilot](https://github.com/asiusai/openpilot). On a Dragon, its build runs `compile_npu.py` once for each model. That takes about 3 seconds on the device.
-openpilot's `hexagond` owns the DSP session. modeld and dmonitoringmodeld connect to it.
+Use [asiusai/openpilot](https://github.com/asiusai/openpilot) on a Dragon. The model files for the DSP are on
+[Hugging Face](https://huggingface.co/karelnagel/openpilot-npu): openpilot's `hexagond` downloads the ones that its `models/driving_npu/models.json` names.
+`hexagond` owns the DSP session. modeld and dmonitoringmodeld connect to it. Until the files are there, the GPU runs both models.
+
+The conversion runs on a PC:
 
 | File | Use |
 | --- | --- |
-| `compile_npu.py` | Convert the ONNX file that belongs to a calibration file. Needs only NumPy |
-| `calibrate.py` | Make a calibration file from camera images, and compute the exact results of each DSP layer |
+| `export_images.py` | Camera planes of recorded segments, as modeld makes them: windows for the calibrations, drives for the 8-bit weights and the tests. In openpilot's Python environment |
+| `calibrate.py` | Make a calibration file from the windows: activation ranges and offset corrections. It also computes the exact results of each DSP layer |
 | `quantize_policy.py` | Add the 8-bit weights of the policy to the calibration file. Needs onnx and onnxruntime |
+| `compile_npu.py` | Convert the ONNX file that belongs to a calibration file, and write its address and hashes to `models.json`. Needs only NumPy |
+| `score.py` | Compare the outputs of the DSP on test drives with full precision |
 | `dsp/model.dsp`, `dsp/` | The DSP program and its source |
-| openpilot: `models/driving_npu/*-calibration.npz` | The SHA-256 of the ONNX file, activation ranges, offset corrections and 8-bit policy weights. They contain no images |
-| openpilot: `check_npu.py` | Compare the NPU and the GPU with the full-precision models on recorded drives. Measure time and power. Export images and frame sequences for the calibration |
+| openpilot: `check_npu.py` | On a device: compare the NPU and the GPU with full precision on its recordings, measure time and power, and run the test drives for `score.py` |
 | openpilot: `tests/npu_layers.py`, `tests/npu_drive.py` | Compare every layer bit for bit, and run simulated drives |
 
 ## A new model
 
-A calibration file belongs to one ONNX file. The build stops with an error for any other file. Make the conversion for each new model in the same change that adds its ONNX file:
+A model file for the DSP belongs to one ONNX file. openpilot's build and tests stop with an error for any other file.
+Make the conversion for each new model in the same change that adds its ONNX file:
 
-1. Export camera images from one segment of each of 50 or more drives, with day, night and different roads. Use drives of the cameras that run the model. Keep some drives for step 5.
-   The segments need their logs: the images get the camera calibration of each drive, as modeld does. With one typical calibration for all drives,
-   the ranges fit images that the car never sees: on Dragon drives the error rose from 0.13 % to 0.36 %.
+1. Choose segments of at least 500 drives: all devices with these cameras, day, night and different roads. Keep every sixth drive for the tests.
+   Export them. The segments need their logs: the images get the camera calibration of each drive, as modeld does.
+   Export every eighth segment a second time with `--uncalibrated`: a new device warps the images with zero angles until its first calibration.
 
    ```bash
-   python3 -m openpilot.selfdrive.modeld.check_npu --export IMAGES --model driving SEGMENT...
-   python3 -m openpilot.selfdrive.modeld.check_npu --sequences DRIVES SEGMENT...
+   python3 export_images.py windows WINDOWS SEGMENT...
+   python3 export_images.py drive DRIVES SEGMENT...
+   python3 export_images.py drive TEST/SOURCE TEST_SEGMENT... --frames 200
+   python3 export_images.py monitoring MONITORING SEGMENT...
    ```
 2. If `calibrate.py` reports a new structure: change the functions at the end of `compile_npu.py`, and the same sequence of layers in `dsp/model.c`, `dsp/policy.h` or `dsp/monitoring.h`. Then use `--new-structure`.
-3. Make the calibration. It replaces the old file in openpilot:
+3. Make the calibrations. Each one starts from the file of the model before, which is on Hugging Face next to its model file:
 
    ```bash
-   python3 calibrate.py driving MODELS/driving_supercombo.onnx MODELS/driving_npu/driving-calibration.npz IMAGES/driving-*.npy
+   python3 calibrate.py driving driving_supercombo.onnx driving-calibration.npz WINDOWS/*.npz
+   python3 calibrate.py monitoring dmonitoring_model.onnx monitoring-calibration.npz MONITORING/*.npy
    ```
-4. Add the 8-bit policy weights. This runs the model on the frame sequences, and takes about an hour on a PC:
+4. Add the 8-bit policy weights. This runs the model on the drives: about 20 minutes for 800 drives on a PC with 32 threads.
 
    ```bash
-   python3 quantize_policy.py MODELS/driving_supercombo.onnx MODELS/driving_npu/driving-calibration.npz DRIVES/*.npy
+   python3 quantize_policy.py driving_supercombo.onnx driving-calibration.npz DRIVES/*.npz --test TEST/*/*.npz
    ```
-5. Build openpilot on a device. Then run `tests/npu_layers.py`, `check_npu.py` with other drives, and one hour of `tests/npu_drive.py`.
-6. Commit the calibration file together with the ONNX file. `tests/test_npu_models.py` fails when they do not belong together.
+5. Convert, and upload the files of FILES to `compile_npu.URL`:
 
-Calibration matters. With ranges from 8 images the driving features had an error of 2.9 %, and with 72 drives 0.2 %.
-The camera matters too: with 153 drives of Dragon cameras, the error of the last vision layer on other Dragon drives fell from 1.0 % to 0.29 %.
+   ```bash
+   python3 compile_npu.py driving driving_supercombo.onnx driving-calibration.npz FILES OPENPILOT/selfdrive/modeld/models/driving_npu/models.json
+   python3 compile_npu.py monitoring dmonitoring_model.onnx monitoring-calibration.npz FILES OPENPILOT/selfdrive/modeld/models/driving_npu/models.json
+   ```
+6. On a device with this openpilot: `tests/npu_layers.py`, `check_npu.py`, and one hour of `tests/npu_drive.py`. Then the test drives of all sources:
+   `check_npu.py --drives OUTPUTS TEST/*/*.npz` on the device, and `score.py driving_supercombo.onnx OUTPUTS TEST/*/*.npz` on the PC.
+7. Commit `models.json` together with the ONNX file. `tests/test_npu_models.py` fails when they do not belong together.
+
+What the data must cover. Each of these was a real error:
+
+- Few images: with ranges from 8 images the driving features had an error of 2.9 %, and with 72 drives 0.2 %.
+- One camera calibration for all drives: the ranges fit images that the car never sees. On Dragon drives the error rose from 0.13 % to 0.36 %.
+- No uncalibrated images: on a device before its first calibration the big model had an error of 0.23 %, with them 0.09 %.
+- No desires, one traffic side and one pair of delays in the drives for the 8-bit weights: the rounding set the first layer of the desire encoder to zero.
+  The drive files have mixed values for these inputs, and the encoders keep 16-bit weights.
+- One scene with values far above all others (an empty road, 180 times in the last block): it took the precision of all other scenes.
+  `calibrate.py` leaves such a file out of the ranges of those layers.
 
 ## Build the DSP program
 
@@ -79,9 +110,12 @@ A change in the source, even in a comment, can change the order of the instructi
 - The pointwise layers of the driving model read their weights from 96 KB slots at the top of VTCM. DMA fills the slots in layer order while the layers before them run.
   Later stages have smaller tensors, so their slots reach further down. The load finds the chunks with a pass through the layers that only reads the model.
 - A pointwise layer and its gelu: the other vector thread applies the gelu to each output tile that HMX has finished.
+- The sum of the two passes of a tile waits until HMX has the next tile. A vector read of a tile that HMX has just written waits about 75 ns:
+  that was 0.2 ms in each model.
 - Policy networks: single-precision vectors between matrix products. Each row of a matrix product has its own 16-bit input scale. Two HMX stores return the exact sum of the high weight bytes, and a third store the sum of the low bytes.
-  8-bit matrices need one HMX pass and two stores. GPTQ rounds their weights with the covariance of their inputs on recorded drives, and each row takes the scale with the smallest error.
-- The policy reads 30 MB of weights per frame. DMA copies them in order to three 512 KB slots of VTCM (fast DSP memory) while HMX works.
+  8-bit matrices need one HMX pass and two stores. GPTQ rounds their weights with the covariance of their inputs on recorded drives, each row takes the scale
+  with the smallest error, and the bias takes the mean error. `compile_npu.EIGHT_BIT` names the matrices: the final layers and the encoders keep 16 bits.
+- The policy reads 36 MB of weights per frame, which takes 1.7 ms at the rate of DMA. DMA copies them in order to three 512 KB slots of VTCM (fast DSP memory) while HMX works.
   Both vector threads take the heads of the attention and the channels of the vision head. One thread converts the output tiles of a matrix while HMX works on the next tile.
 - The parameters of the policy leave the cache between frames. Without a prefetch, each layer norm waits for DDR.
 - Sums over the lanes of a vector leave the result in all lanes. A move from a vector to a scalar register stops the core, and so does a scalar read of data that HVX wrote.

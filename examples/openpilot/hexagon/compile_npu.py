@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Convert the stock ONNX models for the Hexagon DSP. The build runs this once for each model.
+"""Convert the stock ONNX models for the Hexagon DSP, on a PC: compile_npu.py driving|monitoring MODEL.onnx CALIBRATION.npz FOLDER PINS.json
 
-The weights keep their values: they only become 16-bit integers in the memory layout of the DSP program.
+The weights keep their values: they become 16-bit integers in the memory layout of the DSP program, or the 8-bit integers of quantize_policy.py.
 The calibration file has the activation ranges of each layer from recorded drives, and small offset corrections.
 It belongs to one ONNX file. Any other file is an error: each new model needs its own calibration and tests.
+FOLDER gets the model file and a copy of the calibration file. Upload both to URL. PINS.json is openpilot's models/driving_npu/models.json:
+it gets their addresses and hashes.
 """
 import argparse
 import base64
@@ -15,6 +17,8 @@ from math import erfc, pi
 from pathlib import Path
 
 import numpy as np
+
+URL = 'https://huggingface.co/karelnagel/openpilot-npu/resolve/main/'       # the folder of the model files
 
 # ***** ONNX *****
 
@@ -351,9 +355,10 @@ def pack(magic, layers, stream, *extra):
 
 # ***** driving model *****
 
-# The matrices with 8-bit weights (quantize_policy.py): the policy without its encoders. The encoders of desire, traffic side and delays keep 16 bits.
-# The vision head keeps 16 bits too.
-EIGHT_BIT = r'(off_policy|on_policy|point_policy)\.(?!.*encoder)'
+# The matrices with 8-bit weights (quantize_policy.py): the transformers, the summarizers of the off and on policy, and the networks of the outputs.
+# These keep 16 bits: the encoders of desire, traffic side and delays (few of their inputs are in recorded drives), the final layers and the summarizer
+# of the point policy (0.6, 0.5 and 2.1 M weights that gave half of the 8-bit error), and the vision head.
+EIGHT_BIT = r'((off_policy|on_policy)\.(?!.*(encoder|final_layer))|point_policy\.hydra\.head_mlp)'
 
 # The ONNX exporter renamed and transposed some weights.
 RENAMED = {f'{side}.temporal_summarizer.{name}': f'val_{value}' for side, values in (('off_policy', (254, 255, 258, 259, 273, 276)),
@@ -403,9 +408,15 @@ def driving(w, calibration):
   def weight(name):
     return w[RENAMED[name]].T if name in RENAMED else w[name + '.weight']
 
-  def matrix(name):
-    q8 = (calibration[f'q8.{name}'], calibration[f'step8.{name}']) if f'q8.{name}' in calibration and re.match(EIGHT_BIT, name) else None
-    stream.matrix(weight(name), w.get(name + '.bias'), q8)
+  def matrix(*names):
+    """One product for the outputs of all names. With 8-bit weights, the bias takes the mean error of the rounding."""
+    rows = [weight(n) for n in names]
+    bias = np.concatenate([w.get(n + '.bias', np.zeros(len(r), np.float32)) for n, r in zip(names, rows, strict=True)])
+    q8 = None
+    if all(re.match(EIGHT_BIT, n) for n in names) and 'q8.' + names[0] in calibration:        # calibrate.py has no 8-bit weights yet
+      q8 = [np.concatenate([calibration[f'{k}.{n}'] for n in names]) for k in ('q8', 'step8')]
+      bias = bias + np.concatenate([calibration[f'bias8.{n}'] for n in names])
+    stream.matrix(np.concatenate(rows), bias, q8)
 
   def norm(name):
     stream.add(w[name + '.weight'], w[name + '.bias'])
@@ -448,8 +459,7 @@ def driving(w, calibration):
   q = 'point_policy.'
   mlp(q + 'summarizer.mlp1')
   mlp(q + 'summarizer.mlp2')
-  f = [q + 'hydra.final_layer.' + h for h in ('lane_lines', 'lane_lines_prob', 'road_edges', 'meta', 'desire_pred', 'wide_from_device_euler', 'road_transform')]
-  stream.matrix(np.concatenate([weight(n) for n in f]), np.concatenate([w[n + '.bias'] for n in f]))
+  matrix(*(q + 'hydra.final_layer.' + h for h in ('lane_lines', 'lane_lines_prob', 'road_edges', 'meta', 'desire_pred', 'wide_from_device_euler', 'road_transform')))
   mlp(q + 'hydra.head_mlp.pose')
   matrix(q + 'hydra.final_layer.pose')
   stream.add(w[q + 'hydra.scale_layer.pose.scale'])
@@ -547,6 +557,8 @@ def convert(name, source, calibration):
   source_sha256 = hashlib.sha256(source.read_bytes()).hexdigest()
   if source_sha256 != str(calibration['source']):
     raise ValueError(f'There is no NPU conversion for this {source.name} ({source_sha256[:16]}). Make one: see "A new model" in {Path(__file__).parent}/README.md')
+  if name == 'driving' and not any(k.startswith('q8.') for k in calibration):
+    raise ValueError('The calibration file has no 8-bit weights for the policy: run quantize_policy.py')
   weights, _, _, metadata = read_onnx(source)
   model, _ = {'driving': driving, 'monitoring': monitoring}[name](rename(weights, calibration['names']), calibration)
   slices = pickle.loads(base64.b64decode(metadata['output_slices']))
@@ -554,10 +566,27 @@ def convert(name, source, calibration):
                  'output_slices': {k: [v.start, v.stop] for k, v in slices.items()}}
 
 
+def publish(folder, pins, name, model, info, calibration=None):
+  """Write a model file (and its calibration file) with its hash in the name, and its description to the pin file."""
+  files = {'': (f'{name}-{info["model_sha256"][:12]}.bin', model)}
+  if calibration is not None:
+    files['calibration_'] = (f'{name}-calibration-{hashlib.sha256(calibration).hexdigest()[:12]}.npz', calibration)
+  folder.mkdir(parents=True, exist_ok=True)
+  entry = {'source_sha256': info['source_sha256']}
+  for key, (file, data) in files.items():
+    (folder / file).write_bytes(data)
+    entry |= {key + 'url': URL + file, key + 'size': len(data), (key or 'model_') + 'sha256': hashlib.sha256(data).hexdigest()}
+  entry['output_slices'] = info['output_slices']
+  found = json.loads(pins.read_bytes()) if pins.is_file() else {}
+  text = json.dumps({**found, name: entry}, indent=2)
+  pins.write_text(re.sub(r'\[\s+(\d+),\s+(\d+)\s+\]', r'[\1, \2]', text) + '\n')
+  print(f'{folder / files[""][0]}: {len(model) / 1e6:.1f} MB')
+
+
 if __name__ == '__main__':
-  parser = argparse.ArgumentParser(description=__doc__)
+  parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
   parser.add_argument('name', choices=('driving', 'monitoring'))
-  for argument in ('onnx', 'calibration', 'output'):
+  for argument in ('onnx', 'calibration', 'folder', 'pins'):
     parser.add_argument(argument, type=Path)
   args = parser.parse_args()
   with np.load(args.calibration) as data:
@@ -565,5 +594,4 @@ if __name__ == '__main__':
       model, info = convert(args.name, args.onnx, dict(data))
     except ValueError as error:
       parser.exit(1, f'{error}\n')
-  args.output.write_bytes(model)
-  args.output.with_suffix('.json').write_text(json.dumps(info, indent=2) + '\n')
+  publish(args.folder, args.pins, args.name, model, info, args.calibration.read_bytes())

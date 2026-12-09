@@ -1,49 +1,53 @@
 # openpilot's big driving model on the Hexagon DSP
 
 comma.ai makes this model for an external GPU. Here it runs on the Hexagon v68 DSP (NPU) of a Qualcomm QCS6490, together with driver monitoring.
-The model is "Fairy Tale" of 22 November 2026: a ConvNeXt-XL vision network and two transformers, with 382 million weights.
+The model is "Springbock": a ConvNeXt-XL vision network and two transformers, with 382 million weights.
 It is not trained again. Its weights become 8-bit integers, and 16-bit integers in the layers where they matter. All activations have 16 bits.
 
 | | |
 | --- | --- |
-| Time per frame on the DSP | 29 ms |
-| Work in the pause after a frame | 5.5 ms |
-| Driver monitoring, time per frame | 4.7 ms |
+| Time per frame on the DSP | 28 ms |
+| Work in the pause after a frame | 5 ms |
+| Driver monitoring, time per frame | 3.4 ms, after it has waited 3 ms for the driving model |
 
-| Against full precision | NPU | 16-bit floating point |
+79 test drives that the conversion did not see, with desires, both traffic sides and different delays (`convert/score.py`, 164 frames of each drive):
+
+| Drives | Error of all outputs | Largest error of the lateral acceleration |
 | --- | --- | --- |
-| Error of all outputs | 0.074 % | 0.051 % |
-| Lateral acceleration, largest error | 0.004 m/s² | 0.004 m/s² |
-| Lateral acceleration, rms error | 0.0004 m/s² | 0.0003 m/s² |
+| 4 Dragons, 30 drives | 0.10 to 0.13 % | 0.007 m/s² |
+| comma four, 5 drives | 0.14 % | 0.005 m/s² |
+| comma5k, 30 drives | 0.09 % | 0.005 m/s² |
+| Devices before their first calibration, 14 drives | 0.09 % | 0.003 m/s² |
 
-Errors: 4,400 frames of 11 recorded drives that the conversion did not see, without the first 0.2 s of each drive. With them, the error of all outputs is 0.121 %:
-the model then compares the camera image with an empty one.
-The model was tested with recorded drives and simulated cameras. It has not driven a car.
+The model has driven a car on a Dragon: 32 ms per frame in modeld, no missed frame.
+
+The time is near the limits of the DSP: the matrix engine computes for 20 of the 28 ms, and waits 4 ms for weights (481 MB per frame at 21 GB/s).
+Stage 2 runs at the rate of the engine, and stage 3 at the rate of the memory.
 
 ## Use
 
-Use the branch `big-npu` of [asiusai/openpilot](https://github.com/asiusai/openpilot/tree/big-npu) on a Dragon. Its first build downloads the model from
-[Hugging Face](https://huggingface.co/karelnagel/openpilot-big-npu) (422 MB).
+Use [asiusai/openpilot](https://github.com/asiusai/openpilot) on a Dragon, and set the param `DragonDrivingBackend` to `BIG_NPU`.
+`hexagond` downloads the model from [Hugging Face](https://huggingface.co/karelnagel/openpilot-npu) (422 MB), and drives with the small model until it is there.
 
 | File | Use |
 | --- | --- |
 | `big.dsp`, `big.c` and the header files | The DSP program and its source. Driver monitoring comes from `../dsp` |
 | `build.sh` | Build the DSP program. It needs the tools of [`../dsp/build.sh`](../README.md#build-the-dsp-program) |
 | `convert/` | Make the model file on a PC |
-| openpilot: `models/driving_npu/big.json` | Address and hash of the model file |
-| openpilot: `tests/npu_layers.py`, `tests/npu_drive.py`, `check_npu.py` | Compare the layers with the exact arithmetic, run simulated drives, and save outputs for `convert/score.py` |
+| openpilot: `models/driving_npu/models.json` | Address and hash of the model file |
+| openpilot: `tests/npu_layers.py`, `tests/npu_drive.py`, `check_npu.py` | Compare the layers with the exact arithmetic, run simulated drives, and run the test drives for `convert/score.py` |
 
 ## A new model
 
 openpilot's `test_npu_models.py` fails when comma changes `big_driving_tinygrad.pkl`. For a model with the same structure, make a new conversion.
-You need PyTorch, a GPU with 24 GB, and about 700 recorded drives with day, night and different roads. All scripts run in one work folder:
+You need PyTorch, a GPU with 24 GB, and the exports of [the small models](../README.md#a-new-model): about 800 windows files in `calibration`,
+150 in `test`, with uncalibrated ones in both. All scripts run in one work folder:
 
 1. `extract.py big_driving_tinygrad.pkl big_driving_supercombo.onnx weights.pt`: the weights with names. The file has no names, so an older ONNX file gives them.
-2. `export_images.py windows calibration SEGMENT...`, in openpilot's Python environment. Keep every sixth drive for `test`.
-3. `ranges.py`, `policy.py`, `vision.py`, `heads.py`. This takes about 30 minutes.
-4. `export.py big_driving_tinygrad.pkl big.bin URL`. Upload `big.bin`, and copy `big.json` to openpilot.
-5. `export_images.py drive runs SEGMENT`, `reference.py runs/SEGMENT.npy reference.npz`. Then run `tests/npu_layers.py reference.npz` on a device.
-6. Run `check_npu.py --outputs FOLDER` on a device with other drives, then `score.py FOLDER/*.npz` on the PC, and one hour of `tests/npu_drive.py`.
+2. `ranges.py`, `policy.py`, `vision.py`, `heads.py`. This takes about 30 minutes.
+3. `export.py big_driving_tinygrad.pkl FILES OPENPILOT/selfdrive/modeld/models/driving_npu/models.json`. Upload the file of FILES to `compile_npu.URL`.
+4. `reference.py DRIVE.npz reference.npz` with one drive file. Then run `tests/npu_layers.py reference.npz` on a device.
+5. On a device with `BIG_NPU`: `check_npu.py --drives OUTPUTS TEST/*/*.npz`, then `score.py OUTPUTS TEST/*/*.npz` on the PC, and one hour of `tests/npu_drive.py`.
 
 ## Design
 

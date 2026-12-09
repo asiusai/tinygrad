@@ -104,8 +104,8 @@ static __attribute__((noinline)) void load(V *dst, const V *src, int count) {   
 
 // VTCM plan: work tensors from the bottom, layer weights from the top.
 static const V *table;
-static V *scratch;      // one HMX tile, then 128 vectors for each thread
-enum { SCRATCH = 16 + 128 * WORKERS };
+static V *scratch;      // two HMX tiles for the low passes, then 128 vectors for each thread
+enum { SCRATCH = LOW + 128 * WORKERS };
 static V *weights;      // the space for the weights of one layer
 static __attribute__((noinline)) void pw(const V *in, const V *skip, V *out, int tiles, int in_tiles, int out_tiles) {
   const int size = EVEN(in_tiles) * out_tiles * 16;
@@ -256,7 +256,7 @@ static inline __attribute__((always_inline)) void depthwise_part(int worker, int
   const int out_height = stride == 2 ? (job.height + 1) / 2 : job.height, out_columns = stride == 2 ? columns / 2 : columns;
   const int y0 = i % 2 ? (out_height + 1) / 2 : 0, y1 = i % 2 ? out_height : (out_height + 1) / 2;
   const DepthwiseChannels *channels = (const DepthwiseChannels *)job.channels + o;
-  V *pads = scratch + 16 + 128 * worker;
+  V *pads = scratch + LOW + 128 * worker;
   for (int k = 0; k < 8; k++) pads[k] = Q6_V_vxor_VV(channels->pad, SIGN);
   const Inputs inputs = {job.in, pads, job.height, columns, job.channel_tiles, o / job.times};
   const V *weights = job.weights + o * taps * pairs * 2, bias = channels->bias, shift = channels->shift;
@@ -367,7 +367,7 @@ static __attribute__((noinline)) V *vision(const uint8_t *const planes[24], int 
   V *columns = x + 8192;
   scratch = columns + 4 * 8 * 16;
   { const V *bias = section(2 * 4), *w = section(8 * 2 * 16);
-    V *wv = scratch + 16 + 128, *bv = wv + 8 * 2 * 16;
+    V *wv = scratch + LOW + 128, *bv = wv + 8 * 2 * 16;
     if (!ws.planning) {
     load(wv, w, 8 * 2 * 16); load(bv, bias, 8);
     // Each output row reads 72 image rows. Copy the images to VTCM first.

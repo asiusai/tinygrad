@@ -1,4 +1,4 @@
-"""Exact results of the integer network: reference.py IMAGE.npy reference.npz. IMAGE: a frame (2, 6, 128, 256), or a file of export_images.py drive.
+"""Exact results of the integer network: reference.py DRIVE.npz reference.npz. DRIVE: a drive file of ../../export_images.py: its first frame counts.
 
 openpilot's tests/npu_layers.py compares the DSP with them. The car stands still: both images of a camera are the same.
 """
@@ -26,8 +26,7 @@ def main(source, path):
   L, P = load('vision.pt'), load('policy.pt')
   sim.EXACT = True
   out = {}
-  image = np.load(source)
-  image = image[0] if image.ndim == 5 else image
+  image = np.load(source)['planes'][0]
   x = torch.from_numpy(np.stack([image, image], 1).reshape(1, 24, 128, 256))
   out['pixels'] = image
 

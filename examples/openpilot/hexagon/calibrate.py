@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Make the calibration file of a model for compile_npu.py, from camera images of many different drives.
-calibrate.py driving|monitoring MODEL.onnx OUT.npz IMAGES.npy...
+calibrate.py driving|monitoring MODEL.onnx OUT.npz IMAGES...
 
-OUT.npz is the calibration file in openpilot. The tool replaces it, and first compares the structure of the old and the new model.
-openpilot's check_npu.py --export writes the image files: (n, planes, height, width) bytes, the input of the first layer.
+OUT.npz is the calibration file of the model before. The tool replaces it, and first compares the structure of the old and the new model.
+export_images.py writes the image files: windows files for driving, monitoring files for monitoring.
 Use at least 50 drives with day, night and different roads, and keep other drives for the test. Eight images gave errors above 2 %.
 """
 import argparse
@@ -101,20 +101,43 @@ def run_float(graph, pixels, done=lambda name, x: None, branch=lambda name, x: N
   graph.walk(x, layer, gelu, scale, lambda _, residual, x: (residual + x).realize(), done)
 
 
+def load(path, per=2):
+  """The input images of the first layer, (n, planes, height, width) bytes. A windows file gives `per` images of each window: each camera 0.2 s ago and now."""
+  if path.suffix != '.npz':
+    return np.load(path, mmap_mode='r')
+  with np.load(path) as data:
+    p = data['planes']          # (windows, frames, cameras, 6, height, width)
+  t = np.linspace(1, p.shape[1] - 1, per).astype(int)
+  return np.stack([p[:, t - 1], p[:, t]], 3).reshape(-1, 24, *p.shape[-2:])
+
+
+OUTLIER = 4      # times the 99th percentile of all files
+
+
 def statistics(graph, files, batch=16):
-  """Largest absolute value and mean per channel of every stored tensor"""
-  found, count = {}, 0
+  """Largest absolute value and mean per channel of every stored tensor.
+  A scene can make a layer many times larger than all others: one empty road did that 180 times in the last block. Such a file does not count for
+  that tensor, or its range would take the precision of all other scenes. The DSP limits the values there."""
+  peaks, sums, dropped = {}, {}, set()
   def done(name, x):
     peak, mean = x.abs().max((0, 2, 3)).cat(x.mean((0, 2, 3))).numpy().reshape(2, -1)
-    found['peak.' + name] = np.maximum(found.get('peak.' + name, 0), peak)
-    found['mean.' + name] = found.get('mean.' + name, 0) + mean.astype(np.float64) * n
+    by_file, totals = peaks.setdefault(name, {}), sums.setdefault(name, {})
+    by_file[path], totals[path] = np.maximum(by_file.get(path, 0), peak), totals.get(path, 0) + np.append(mean.astype(np.float64) * n, n)
   for path in files:
-    images = np.load(path, mmap_mode='r')
+    images = load(path)
     for i in range(0, len(images), batch):
       n = len(x := np.array(images[i:i + batch]))
       run_float(graph, x, done)
-      count += n
-  return {k: v / count if k.startswith('mean.') else v for k, v in found.items()}
+  found = {}
+  for name, by_file in peaks.items():
+    largest = {path: peak.max() for path, peak in by_file.items()}
+    kept = [path for path, value in largest.items() if value <= OUTLIER * np.percentile(list(largest.values()), 99)]
+    dropped |= set(by_file) - set(kept)
+    total = sum(sums[name][path] for path in kept)
+    found['peak.' + name], found['mean.' + name] = np.max([by_file[path] for path in kept], 0), total[:-1] / total[-1]
+  for path in sorted(dropped):
+    print(f'{path.name} has values far above all other files: it does not set the ranges of those layers', flush=True)
+  return found
 
 
 # ***** the arithmetic of the DSP *****
@@ -224,7 +247,7 @@ if __name__ == '__main__':
   graph = Graph(args.name, args.onnx, old['names'] if structure == str(old['structure']) else None)
   calibration = statistics(graph, args.images)
   # One image of each file for the corrections, at most 64
-  images = np.stack([x[len(x) // 2] for x in (np.load(p, mmap_mode='r') for p in args.images[::-(-len(args.images) // 64)]) if len(x)])
+  images = np.stack([x[len(x) // 2] for x in map(load, args.images[::-(-len(args.images) // 64)]) if len(x)])
   calibration |= {'fix.' + k: v for k, v in integer(args.name, graph, calibration).correct(images).items()}
   source = hashlib.sha256(args.onnx.read_bytes()).hexdigest()
   np.savez_compressed(args.output, source=np.array(source), structure=np.array(structure), names=np.array(graph.names), **calibration)

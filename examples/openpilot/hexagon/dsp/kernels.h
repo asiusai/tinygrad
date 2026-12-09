@@ -27,30 +27,38 @@ static inline __attribute__((always_inline)) void hmx_dot(const void *act, const
 
 // Pointwise layer with 16-bit weights. weights: per output tile, the high bytes of all input tiles, then the low bytes. Both start at a 2 KB boundary.
 #define EVEN(n) (((n) + 1) & ~1)
-// bias: per output tile, 64 words for the high pass and 64 words for the low pass. low: one tile of scratch. All in VTCM.
+// bias: per output tile, 64 words for the high pass and 64 words for the low pass. low: LOW vectors of scratch for two tiles. All in VTCM.
 // skip: an optional tensor of the output shape to add. Only the output tiles first..last-1: weights starts with those of tile first.
+// A vector read of a tile that the engine has just written waits about 75 ns. So the sum of a tile waits until the engine has the next tile.
+enum { LOW = 32 };
+static inline __attribute__((always_inline)) void join_passes(V *y, const V *low, const V *skip, V sign) {
+  if (skip) {
+    for (int i = 0; i < 16; i++)
+      y[i] = Q6_V_vxor_VV(Q6_Vh_vadd_VhVh_sat(Q6_V_vxor_VV(Q6_Vuh_vadd_VuhVuh_sat(y[i], low[i]), sign), Q6_V_vxor_VV(skip[i], sign)), sign);
+  } else {
+    for (int i = 0; i < 16; i++) y[i] = Q6_Vuh_vadd_VuhVuh_sat(y[i], low[i]);
+  }
+}
 static __attribute__((noinline)) void pointwise_tiles(const V *act, const uint8_t *weights, const uint32_t *bias, const V *skip, V *out, V *low,
                                                       int tiles, int in_tiles, int out_tiles, int first, int last) {
   const unsigned limit = in_tiles * 2048 - 1, plane = EVEN(in_tiles) * 1024;
   const V sign = SIGN;
-  for (int n = first; n < last; n++) {
+  V *before = 0, *before_low = 0;
+  const V *before_skip = 0;
+  for (int n = first, count = 0; n < last; n++) {
     const uint8_t *w = weights + (n - first) * plane * 2;
-    for (int t = 0; t < tiles; t++) {
+    for (int t = 0; t < tiles; t++, count++) {
       const V *a = act + t * in_tiles * 16;
-      V *y = out + (t * out_tiles + n) * 16;
+      V *y = out + (t * out_tiles + n) * 16, *l = low + (count & 1) * 16;
       hmx_bias(bias + n * 128);
       hmx_dot(a, w, y, limit);
       hmx_bias(bias + n * 128 + 64);
-      hmx_dot(a, w + plane, low, limit);
-      if (skip) {
-        const V *s = skip + (t * out_tiles + n) * 16;
-        for (int i = 0; i < 16; i++)
-          y[i] = Q6_V_vxor_VV(Q6_Vh_vadd_VhVh_sat(Q6_V_vxor_VV(Q6_Vuh_vadd_VuhVuh_sat(y[i], low[i]), sign), Q6_V_vxor_VV(s[i], sign)), sign);
-      } else {
-        for (int i = 0; i < 16; i++) y[i] = Q6_Vuh_vadd_VuhVuh_sat(y[i], low[i]);
-      }
+      hmx_dot(a, w + plane, l, limit);
+      if (before) join_passes(before, before_low, before_skip, sign);
+      before = y; before_low = l; before_skip = skip ? skip + (t * out_tiles + n) * 16 : 0;
     }
   }
+  if (before) join_passes(before, before_low, before_skip, sign);
 }
 
 static void pointwise(const V *act, const uint8_t *weights, const uint32_t *bias, const V *skip, V *out, V *low, int tiles, int in_tiles, int out_tiles) {
