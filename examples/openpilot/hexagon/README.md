@@ -7,13 +7,14 @@ The models are the stock ONNX files. They are not trained again. Their weights b
 
 | | GPU (stock openpilot) | NPU |
 | --- | --- | --- |
-| Driving model, time per frame | 28 ms | 10 ms |
-| Driver monitoring model, time per frame | 13 ms | 4.9 ms |
+| Driving model, time per frame | 28 ms | 6.6 ms |
+| Driver monitoring model, time per frame | 13 ms | 3.7 ms |
 | Power of both models at 20 Hz, over idle | 2.4 W | 0.6 W |
-| Driving, error of all outputs against full precision | 0.31 % | 0.09 % |
-| Driver monitoring, error of all outputs against full precision | 0.72 % | 0.15 % |
+| Driving, error of all outputs against full precision | 0.18 % | 0.11 % |
+| Driver monitoring, error of all outputs against full precision | 0.38 % | 0.09 % |
 
-Results of `check_npu.py --stats`: both models together on one board, and 1,000 frames for each model from drives that the calibration did not see.
+Results of `check_npu.py` on a Dragon: both models together at 20 Hz in modeld, and 1,200 frames of 6 Dragon drives for each model that the calibration did not see.
+The power is from the version of 8 December 2026, measured with a Panda.
 The driving model has steered a car. Driver monitoring was only tested with recorded drives and simulated cameras.
 
 ## Use
