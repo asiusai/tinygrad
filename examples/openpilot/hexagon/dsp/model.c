@@ -10,7 +10,7 @@ extern void *memalign(unsigned, unsigned);
 extern void free(void *);
 
 enum { CAMERA = 2 * 6 * 128 * 256, VTCM = 2 << 20 };
-static struct { uint8_t *model, *vision; unsigned size, loaded, grant; void *power; V *vtcm; const float *params; const uint32_t *sizes; const uint8_t *chunks; int count, at; uint8_t *frames[5]; } S;
+static struct { uint8_t *model, *vision; unsigned size, loaded, grant, param_bytes; void *power; V *vtcm; const float *params; const uint32_t *sizes; const uint8_t *chunks; int count, at; uint8_t *frames[5]; } S;
 
 // The weight stream of the driving vision, see spw()
 enum { WSLOT = 768, WCHUNKS = 192, WRING = 32 };   // vectors of a slot: the weights of one output tile of the widest layer
@@ -104,7 +104,7 @@ static __attribute__((noinline)) void load(V *dst, const V *src, int count) {   
 
 // VTCM plan: work tensors from the bottom, layer weights from the top.
 static const V *table;
-static V *scratch;      // one HMX tile, then a depthwise line buffer per thread
+static V *scratch;      // one HMX tile, then 128 vectors for each thread
 enum { SCRATCH = 16 + 128 * WORKERS };
 static V *weights;      // the space for the weights of one layer
 static __attribute__((noinline)) void pw(const V *in, const V *skip, V *out, int tiles, int in_tiles, int out_tiles) {
@@ -154,60 +154,130 @@ static __attribute__((noinline)) void spw(const V *in, const V *skip, V *out, in
 }
 // Copy layer parameters to VTCM. The kernels read them in their inner loops.
 static const V *local(int vectors, int at) { const V *s = section(vectors); if (!ws.planning) load(weights + at, s, vectors); return weights + at; }
-static struct { const V *in, *weights; V *out; const void *channels; int height, width, tiles, channel_tiles, taps, times; } job;
+static struct { const V *in, *weights; V *out; const void *channels; int height, width, tiles, channel_tiles, times; } job;
 static void gelu_part(int worker, int c) { gelu(job.in, job.out, table, job.channels, job.tiles, job.channel_tiles, c, c + 1); (void)worker; }
 static void activate(V *x, int tiles, int channel_tiles) {
   job.in = job.out = x; job.channels = local(channel_tiles * 5, 0); job.tiles = tiles; job.channel_tiles = channel_tiles;
   together(gelu_part, channel_tiles);
 }
-// Parts of two rows. Adjacent rows share a tile in the small stages, but never a vector.
-static void dw_part(int worker, int i) {
-  V *line = scratch + 16 + 128 * worker;
-  if (job.taps == 7) depthwise7(job.in, job.out, job.weights, job.channels, line, job.height, job.width, job.channel_tiles, 2 * i, 2 * i + 2);
-  else depthwise3(job.in, job.out, job.weights, job.channels, line, job.height, job.width, job.channel_tiles, job.times, 2 * i, 2 * i + 2);
+// A pointwise layer and its gelu, with the same results. The matrix engine finishes one output tile after the other. The other vector thread
+// starts the gelu of each finished tile, and the main thread helps when the engine is done. The gelu parameters lie behind the bias words.
+static struct { int ready, next; } fuse;
+static void fused_gelu(int worker, int index) {
+  (void)index;
+  for (int c; (c = LOAD(fuse.next)) < job.channel_tiles;) {
+    if (c < LOAD(fuse.ready) && __atomic_compare_exchange_n(&fuse.next, &c, c + 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) gelu_part(worker, c);
+    else __asm__ volatile("{ pause(#8) }");
+  }
 }
-static void dw(const V *in, V *out, int height, int width, int channel_tiles, int times, int taps) {
-  const int outputs = channel_tiles * times;
-  job.in = in; job.out = out; job.height = height; job.width = width; job.channel_tiles = channel_tiles; job.times = times; job.taps = taps;
-  job.channels = local(outputs * 3, 0); job.weights = local(outputs * taps * (taps + 1), outputs * 3);
-  together(dw_part, height / 2);
+static __attribute__((noinline)) void spw_gelu(const V *in, V *out, int tiles, int in_tiles, int out_tiles) {
+  if (ws.planning) { spw(in, 0, out, tiles, in_tiles, out_tiles); activate(out, tiles, out_tiles); return; }
+  const int plane = EVEN(in_tiles) * 1024, per = WSLOT * 128 / (2 * plane);
+  const V *bias = section(out_tiles * 4);
+  section(EVEN(in_tiles) * out_tiles * 16);
+  V *words = (V *)(((uintptr_t)weights + 2047) & ~2047u);
+  load(words, bias, out_tiles * 4);
+  job.in = job.out = out; job.channels = local(out_tiles * 5, (int)(words - weights) + out_tiles * 4); job.tiles = tiles; job.channel_tiles = out_tiles;
+  fuse.ready = fuse.next = 0;
+  start(fused_gelu);
+  for (int n = 0; n < out_tiles; n += per) {
+    ws_arrive(ws.used);
+    const uint8_t *place = (const uint8_t *)ws.place[ws.used % WRING];
+    for (int k = n; k < n + per && k < out_tiles; k++) {
+      pointwise_tiles(in, place + (k - n) * plane * 2, (const uint32_t *)words, 0, out, scratch, tiles, in_tiles, out_tiles, k, k + 1);
+      __asm__ volatile("{ syncht }" : : : "memory");
+      __atomic_store_n(&fuse.ready, k + 1, __ATOMIC_RELEASE);
+    }
+    ws_queue(ws.place[ws.used++ % WRING]);
+  }
+  fused_gelu(0, 0);
+  settle();
 }
-
-// Stride 2. times outputs per input channel: output tile c*times+m holds the outputs m of the input channels of tile c.
-static inline __attribute__((always_inline)) void strided(const V *src, V *dst, int height, int width, int channel_tiles, int times, int taps, int o) {
-  const int outputs = channel_tiles * times, pairs = (taps + 1) / 2, half = taps / 2, columns = width / 2;
-  const DepthwiseChannels *channels = job.channels;
-  const V *all = job.weights, sign = SIGN;
-  {
-    const int c = o / times;
-    const V bias = channels[o].bias, shift = channels[o].shift, pad = channels[o].pad;
-    for (int y = 0; y < (height + 1) / 2; y++) for (int x = 0; x < columns / 2; x++) {
-      V even = bias, odd = bias;
-      for (int r = 0; r < taps; r++) {
-        const int iy = 2 * y + r - half, first = iy * columns;
-        const V *w = all + (o * taps + r) * pairs * 2;
-        for (int p = 0; p < pairs; p++) {
-          // Output site 2x reads the input pairs from 2x - pairs/2. Output site 2x+1 reads one pair further.
-          const int a = 2 * x - pairs / 2 + p, b = a + 1, in = iy >= 0 && iy < height;
-#define AT(q) (in && (q) >= 0 && (q) < columns ? Q6_V_vxor_VV(src[((first + (q)) / 16 * channel_tiles + c) * 16 + (first + (q)) % 16], sign) : pad)
-          even = Q6_Vw_vdmpyacc_VwVhVh_sat(even, AT(a), w[p]);
-          odd = Q6_Vw_vdmpyacc_VwVhVh_sat(odd, AT(b), w[p]);
-#undef AT
-        }
-      }
-      const int at = y * columns / 2 + x;
-      dst[(at / 16 * outputs + o) * 16 + at % 16] = Q6_V_vxor_VV(Q6_Vh_vsat_VwVw(Q6_Vw_vasr_VwVw(odd, shift), Q6_Vw_vasr_VwVw(even, shift)), sign);
+// ***** depthwise filters *****
+// Blocks of 4 output pairs keep their sums in registers for all filter rows. Stride 1: output pair x reads the input pairs from x - (taps/2+1)/2.
+// Stride 2: output site 2x reads the pairs from 2x - pairs/2, and site 2x+1 one pair further.
+// times outputs per input channel: output tile c*times+m holds the outputs m of the input channels of tile c.
+// Inputs outside of the image read the pad code from 8 vectors of scratch, so the inner loop has no branches.
+typedef struct { const V *src; const V *pads; int height, columns, tiles, c; } Inputs;
+// Input pairs stride*x - before + k, k < count, of input row iy, for n output pairs from x.
+// fast: the stride*n pairs from stride*x lie in one tile. The pairs before and after them can lie in the next tiles.
+static inline __attribute__((always_inline)) void input_pairs(Inputs in, V *pairs, int iy, int x, int n, int stride, int before, int count, int fast) {
+  const int first = stride * x, middle = stride * n, row = iy * in.columns, inside = (unsigned)iy < (unsigned)in.height;
+  const V sign = SIGN;
+  if (fast) {
+    const int q = row + first, edge = q & 15, base = ((q >> 4) * in.tiles + in.c) * 16 + edge;
+    const int ib = edge ? base - before : base + 16 - before - 16 * in.tiles, ia = edge + middle < 16 ? base + middle : base + 16 * in.tiles - edge;
+    const V *low = (inside & (first != 0)) ? in.src + ib : in.pads, *at = inside ? in.src + base : in.pads;
+    const V *high = (inside & (first + middle != in.columns)) ? in.src + ia : in.pads;
+    _Pragma("clang loop unroll(full)") for (int k = 0; k < count; k++)
+      pairs[k] = Q6_V_vxor_VV(k < before ? low[k] : k < before + middle ? at[k - before] : high[k - before - middle], sign);
+  } else {
+    _Pragma("clang loop unroll(full)") for (int k = 0; k < count; k++) {
+      const int column = first + k - before, q = row + column;
+      pairs[k] = Q6_V_vxor_VV(*(inside && (unsigned)column < (unsigned)in.columns ? in.src + ((q >> 4) * in.tiles + in.c) * 16 + (q & 15) : in.pads), sign);
     }
   }
 }
-
-static __attribute__((noinline)) void strided3(int worker, int o) { strided(job.in, job.out, job.height, job.width, job.channel_tiles, job.times, 3, o); (void)worker; }
-static __attribute__((noinline)) void strided7(int worker, int o) { strided(job.in, job.out, job.height, job.width, job.channel_tiles, job.times, 7, o); (void)worker; }
-static void dw2(const V *in, V *out, int height, int width, int channel_tiles, int times, int taps) {
-  const int outputs = channel_tiles * times;
+// n output pairs from pair x of output row y. The loop over the filter rows stays: unrolled, the larger filters need more registers than there are.
+static inline __attribute__((always_inline)) void depthwise_sites(Inputs inputs, const V *weights, V *dst, int y, int x, int n, int taps, int stride, int fast,
+                                                                 int at, int outputs, int o, V bias, V shift) {
+  const int pairs = (taps + 1) / 2, odd = stride == 2 ? 1 : (taps / 2 + 1) / 2 - taps / 4;     // the first pair of the odd sites, after the first of the even sites
+  const V sign = SIGN;
+  V e[4], d[4];
+  _Pragma("clang loop unroll(full)") for (int j = 0; j < n; j++) e[j] = d[j] = bias;
+  _Pragma("clang loop unroll(disable)") for (int r = 0; r < taps; r++) {
+    const V *w = weights + r * pairs * 2;
+    V in[2 * 4 + 4];
+    input_pairs(inputs, in, stride * y + r - taps / 2, x, n, stride, stride == 2 ? pairs / 2 : (taps / 2 + 1) / 2, stride * (n - 1) + pairs + odd, fast);
+    _Pragma("clang loop unroll(full)") for (int i = 0; i < pairs; i++) {
+      const V we = w[i], wo = w[stride == 2 ? i : pairs + i];
+      _Pragma("clang loop unroll(full)") for (int j = 0; j < n; j++) {
+        e[j] = Q6_Vw_vdmpyacc_VwVhVh_sat(e[j], in[stride * j + i], we);
+        d[j] = Q6_Vw_vdmpyacc_VwVhVh_sat(d[j], in[stride * j + i + odd], wo);
+      }
+    }
+  }
+  _Pragma("clang loop unroll(full)") for (int j = 0; j < n; j++, at++)
+    dst[(at / 16 * outputs + o) * 16 + at % 16] = Q6_V_vxor_VV(Q6_Vh_vsat_VwVw(Q6_Vw_vasr_VwVw(d[j], shift), Q6_Vw_vasr_VwVw(e[j], shift)), sign);
+}
+// Output rows y0..y1-1. fast: all blocks are fast. Otherwise each block reads each pair on its own, and single pairs end the rows.
+static inline __attribute__((always_inline)) void depthwise_rows(Inputs inputs, const V *weights, int y0, int y1, int out_columns, int taps, int stride, int fast,
+                                                                int outputs, int o, V bias, V shift) {
+  for (int y = y0; y < y1; y++) {
+    int x = 0;
+    _Pragma("clang loop unroll(disable)") for (; x + 4 <= out_columns; x += 4)
+      depthwise_sites(inputs, weights, job.out, y, x, 4, taps, stride, fast, y * out_columns + x, outputs, o, bias, shift);
+    if (!fast) for (; x < out_columns; x++) depthwise_sites(inputs, weights, job.out, y, x, 1, taps, stride, 0, y * out_columns + x, outputs, o, bias, shift);
+  }
+}
+// Part i: output tile i/2, and half of the output rows
+static inline __attribute__((always_inline)) void depthwise_part(int worker, int i, int taps, int stride) {
+  const int o = i / 2, pairs = (taps + 1) / 2, outputs = job.channel_tiles * job.times, columns = job.width / 2;
+  const int out_height = stride == 2 ? (job.height + 1) / 2 : job.height, out_columns = stride == 2 ? columns / 2 : columns;
+  const int y0 = i % 2 ? (out_height + 1) / 2 : 0, y1 = i % 2 ? out_height : (out_height + 1) / 2;
+  const DepthwiseChannels *channels = (const DepthwiseChannels *)job.channels + o;
+  V *pads = scratch + 16 + 128 * worker;
+  for (int k = 0; k < 8; k++) pads[k] = Q6_V_vxor_VV(channels->pad, SIGN);
+  const Inputs inputs = {job.in, pads, job.height, columns, job.channel_tiles, o / job.times};
+  const V *weights = job.weights + o * taps * pairs * 2, bias = channels->bias, shift = channels->shift;
+  if (columns % (4 * stride) == 0) depthwise_rows(inputs, weights, y0, y1, out_columns, taps, stride, 1, outputs, o, bias, shift);
+  else depthwise_rows(inputs, weights, y0, y1, out_columns, taps, stride, 0, outputs, o, bias, shift);
+}
+static __attribute__((noinline)) void depthwise3(int worker, int i) { depthwise_part(worker, i, 3, 1); }
+static __attribute__((noinline)) void depthwise5(int worker, int i) { depthwise_part(worker, i, 5, 1); }
+static __attribute__((noinline)) void depthwise7(int worker, int i) { depthwise_part(worker, i, 7, 1); }
+static __attribute__((noinline)) void strided3(int worker, int i) { depthwise_part(worker, i, 3, 2); }
+static __attribute__((noinline)) void strided5(int worker, int i) { depthwise_part(worker, i, 5, 2); }
+static __attribute__((noinline)) void strided7(int worker, int i) { depthwise_part(worker, i, 7, 2); }
+static void dw_params(int outputs, int taps) { job.channels = local(outputs * 3, 0); job.weights = local(outputs * taps * (taps + 1), outputs * 3); }
+static void dw_filter(const V *in, V *out, int height, int width, int channel_tiles, int times, int taps, int stride) {
   job.in = in; job.out = out; job.height = height; job.width = width; job.channel_tiles = channel_tiles; job.times = times;
-  job.channels = local(outputs * 3, 0); job.weights = local(outputs * taps * (taps + 1), outputs * 3);
-  together(taps == 7 ? strided7 : strided3, outputs);
+  static const Work parts[2][3] = {{depthwise3, depthwise5, depthwise7}, {strided3, strided5, strided7}};
+  together(parts[stride - 1][taps / 2 - 1], 2 * channel_tiles * times);
+}
+static void dw(const V *in, V *out, int height, int width, int channel_tiles, int times, int taps, int stride) {
+  dw_params(channel_tiles * times, taps);
+  dw_filter(in, out, height, width, channel_tiles, times, taps, stride);
 }
 
 // One output row of the first 3x3 convolution: 4 tiles of 32 sites, 8 x 32 inputs (216 used), k = channel * 9 + dy * 3 + dx. Code = pixel << 8.
@@ -286,6 +356,10 @@ static void mark(void) { __asm__ volatile("{ syncht }"); if (timing && timed < 9
 static __attribute__((noinline)) V *vision(const uint8_t *const planes[24], int stop, int *vectors) {
   int step = 0;
 #define STEP(tensor, count) do { mark(); if (++step == stop) { ws_drain(); *vectors = (count); return tensor; } } while (0)
+// A pointwise layer and its gelu: two steps. A test that stops between them gets the separate layers.
+#define PW_GELU(in, out, tiles, in_tiles, out_tiles, count) do { \
+    if (stop) { spw(in, 0, out, tiles, in_tiles, out_tiles); STEP(out, count); activate(out, tiles, out_tiles); STEP(out, count); } \
+    else { spw_gelu(in, out, tiles, in_tiles, out_tiles); STEP(out, count); STEP(out, count); } } while (0)
   cursor = S.vision;
   { const V *t = section(3); static V copy[3]; for (int i = 0; i < 3; i++) copy[i] = t[i]; table = copy; }
   // Stem. The first layer has 64 x 128 sites. Its output needs 1 MB.
@@ -320,8 +394,8 @@ static __attribute__((noinline)) V *vision(const uint8_t *const planes[24], int 
   ws_grow(weights + 59 * 2);
   STEP(x, 8192); activate(x, 256, 2); STEP(x, 8192);
   V *a = x + 8192, *b = a + 2048;
-  dw2(x, a, 64, 128, 2, 1, 3); STEP(a, 2048); activate(a, 64, 2); STEP(a, 2048);
-  spw(a, 0, b, 64, 2, 2); STEP(b, 2048); activate(b, 64, 2); STEP(b, 2048);
+  dw(x, a, 64, 128, 2, 1, 3, 2); STEP(a, 2048); activate(a, 64, 2); STEP(a, 2048);
+  PW_GELU(a, b, 64, 2, 2, 2048);
   if (!ws.planning) for (int i = 0; i < 2048; i++) S.vtcm[i] = b[i];
   // Stages: x, skip, wide: one tensor each. hidden: three times the channels.
   int height = 32, width = 64, channels = 2;
@@ -335,24 +409,22 @@ static __attribute__((noinline)) V *vision(const uint8_t *const planes[24], int 
     if (s) {
       // The previous stage left its output (twice the size) at the bottom.
       V *out = S.vtcm + 4 * tensor; scratch = out + 2 * tensor; weights = scratch + SCRATCH;
-      dw2(x, out, height * 2, width * 2, channels / 2, 2, 7); STEP(out, tensor);
-      spw(out, 0, x, height * width / 32, channels, channels); STEP(x, tensor);
-      activate(x, height * width / 32, channels); STEP(x, tensor);
+      dw(x, out, height * 2, width * 2, channels / 2, 2, 7, 2); STEP(out, tensor);
+      PW_GELU(out, x, height * width / 32, channels, channels, tensor);
       scratch = hidden + 3 * tensor; weights = scratch + SCRATCH;
     }
     const int tiles = height * width / 32;
     for (int i = 0; i < blocks[s]; i++) {
-      dw(x, skip, height, width, channels, 1, 3); STEP(skip, tensor);
-      dw(skip, wide_, height, width, channels, 1, 7); STEP(wide_, tensor);
-      spw(wide_, 0, hidden, tiles, channels, channels * 3); STEP(hidden, 3 * tensor);
-      activate(hidden, tiles, channels * 3); STEP(hidden, 3 * tensor);
+      dw(x, skip, height, width, channels, 1, 3, 1); STEP(skip, tensor);
+      dw(skip, wide_, height, width, channels, 1, 7, 1); STEP(wide_, tensor);
+      PW_GELU(wide_, hidden, tiles, channels, channels * 3, 3 * tensor);
       spw(hidden, skip, x, tiles, channels * 3, channels); STEP(x, tensor);
     }
     height /= 2; width /= 2; channels *= 2;
   }
   // 1024 channels on 4 x 8 sites, in the part of VTCM that the weight stream of the policy does not use. The vision stream is complete.
   V *last = S.vtcm + 15360;
-  dw(x, last, 4, 8, 16, 2, 3); STEP(last, 512);
+  dw(x, last, 4, 8, 16, 2, 3, 1); STEP(last, 512);
   *vectors = 512;
   return last;
 }
@@ -365,7 +437,7 @@ static int prepare(void) {                              // all parts of the mode
   uint8_t *p = S.model + 128;
   S.vision = p; p += h[1];
   const V *c = (const V *)p; gelu_erf = c; gelu_tanh = c + 4; silu = c + 8; logistic = c + 12; p += h[2];
-  S.params = (const float *)p; p += h[3];
+  S.params = (const float *)p; S.param_bytes = h[3]; p += h[3];
   for (int i = 0; i < 16; i++) { ((V *)empty_off)[i] = ((V *)p)[i]; ((V *)empty_on)[i] = ((V *)p)[16 + i]; }
   p += h[4];
   S.sizes = (const uint32_t *)p; S.count = h[5]; p += h[6];
@@ -431,7 +503,7 @@ static __attribute__((noinline)) int invoke(unsigned sc, Arg *a) {
     team_start();
     V *r = vision(planes, stop, &vectors);
     if (!stop) {
-      params = S.params; engine = S.vtcm + 12288 + 1024; stream.vtcm = (uint8_t *)S.vtcm;
+      params = S.params; engine = S.vtcm + 12288 + 1024; stream.vtcm = (uint8_t *)S.vtcm; prefetch(params, S.param_bytes);
       stream_start(S.chunks, S.sizes, S.count);
       vision_head(r); mark();
       policy(controls, controls + 8, controls + 10); mark();

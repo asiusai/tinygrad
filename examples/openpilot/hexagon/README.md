@@ -3,7 +3,7 @@
 The small driving model and the driver monitoring model of openpilot run on the Hexagon v68 DSP (NPU) of a Qualcomm QCS6490, for example on a Radxa Dragon Q6A.
 [`big/`](big) has the big driving model.
 One DSP program does it. It uses no QNN and no Qualcomm user libraries: only the FastRPC driver of mainline Linux.
-The models are the stock ONNX files. They are not trained again. Their weights become 16-bit integers.
+The models are the stock ONNX files. They are not trained again. Their weights become 16-bit integers, and 8-bit integers in the policy of the driving model.
 
 | | GPU (stock openpilot) | NPU |
 | --- | --- | --- |
@@ -25,19 +25,21 @@ openpilot's `hexagond` owns the DSP session. modeld and dmonitoringmodeld connec
 | --- | --- |
 | `compile_npu.py` | Convert the ONNX file that belongs to a calibration file. Needs only NumPy |
 | `calibrate.py` | Make a calibration file from camera images, and compute the exact results of each DSP layer |
+| `quantize_policy.py` | Add the 8-bit weights of the policy to the calibration file. Needs onnx and onnxruntime |
 | `dsp/model.dsp`, `dsp/` | The DSP program and its source |
-| openpilot: `models/driving_npu/*-calibration.npz` | The SHA-256 of the ONNX file, activation ranges and offset corrections. They contain no images |
-| openpilot: `check_npu.py` | Compare the NPU and the GPU with the full-precision models on recorded drives. Measure time and power. Export images for the calibration |
+| openpilot: `models/driving_npu/*-calibration.npz` | The SHA-256 of the ONNX file, activation ranges, offset corrections and 8-bit policy weights. They contain no images |
+| openpilot: `check_npu.py` | Compare the NPU and the GPU with the full-precision models on recorded drives. Measure time and power. Export images and frame sequences for the calibration |
 | openpilot: `tests/npu_layers.py`, `tests/npu_drive.py` | Compare every layer bit for bit, and run simulated drives |
 
 ## A new model
 
 A calibration file belongs to one ONNX file. The build stops with an error for any other file. Make the conversion for each new model in the same change that adds its ONNX file:
 
-1. Export camera images from one segment of each of 50 or more drives, with day, night and different roads. Keep some drives for step 4.
+1. Export camera images from one segment of each of 50 or more drives, with day, night and different roads. Use drives of the cameras that run the model. Keep some drives for step 5.
 
    ```bash
    python3 -m openpilot.selfdrive.modeld.check_npu --export IMAGES --model driving SEGMENT...
+   python3 -m openpilot.selfdrive.modeld.check_npu --sequences DRIVES SEGMENT...
    ```
 2. If `calibrate.py` reports a new structure: change the functions at the end of `compile_npu.py`, and the same sequence of layers in `dsp/model.c`, `dsp/policy.h` or `dsp/monitoring.h`. Then use `--new-structure`.
 3. Make the calibration. It replaces the old file in openpilot:
@@ -45,10 +47,16 @@ A calibration file belongs to one ONNX file. The build stops with an error for a
    ```bash
    python3 calibrate.py driving MODELS/driving_supercombo.onnx MODELS/driving_npu/driving-calibration.npz IMAGES/driving-*.npy
    ```
-4. Build openpilot on a device. Then run `tests/npu_layers.py`, `check_npu.py` with other drives, and one hour of `tests/npu_drive.py`.
-5. Commit the calibration file together with the ONNX file. `tests/test_npu_models.py` fails when they do not belong together.
+4. Add the 8-bit policy weights. This runs the model on the frame sequences, and takes about an hour on a PC:
+
+   ```bash
+   python3 quantize_policy.py MODELS/driving_supercombo.onnx MODELS/driving_npu/driving-calibration.npz DRIVES/*.npy
+   ```
+5. Build openpilot on a device. Then run `tests/npu_layers.py`, `check_npu.py` with other drives, and one hour of `tests/npu_drive.py`.
+6. Commit the calibration file together with the ONNX file. `tests/test_npu_models.py` fails when they do not belong together.
 
 Calibration matters. With ranges from 8 images the driving features had an error of 2.9 %, and with 72 drives 0.2 %.
+The camera matters too: with 153 drives of Dragon cameras, the error of the last vision layer on other Dragon drives fell from 1.0 % to 0.29 %.
 
 ## Build the DSP program
 
@@ -60,14 +68,21 @@ A change in the source, even in a comment, can change the order of the instructi
 - Convolution layers: all activations are 16-bit codes in HMX tile layout, with one scale per channel. Weights have 16 bits: HMX runs the high and the low bytes as two passes, and HVX adds the results.
 - A channel keeps a part of the largest range in its layer, because quiet channels can wake up on other roads. The corrections remove the mean error of each layer in order.
 - Depthwise layers use `vdmpy` on halfword pairs. Adjacent halfwords are adjacent sites of one channel.
+  Blocks of 4 output pairs keep their sums in registers for all filter rows. This is twice as fast as sums in memory. Keep the loop over the filter rows:
+  unrolled, the 7 x 7 filter needs more vector registers than there are.
 - A 3 x 3 filter on HMX is a pointwise layer on 9 shifted copies of its input. Put the filter position before the channel in the weights: each copy is then one shuffle.
 - The first layer of the driving model: both vector threads make the shifted copies of the next rows while HMX works on the current row.
 - The pointwise layers of the driving model read their weights from 96 KB slots at the top of VTCM. DMA fills the slots in layer order while the layers before them run.
   Later stages have smaller tensors, so their slots reach further down. The load finds the chunks with a pass through the layers that only reads the model.
+- A pointwise layer and its gelu: the other vector thread applies the gelu to each output tile that HMX has finished.
 - Policy networks: single-precision vectors between matrix products. Each row of a matrix product has its own 16-bit input scale. Two HMX stores return the exact sum of the high weight bytes, and a third store the sum of the low bytes.
-- The policy reads 57 MB of weights per frame. DMA copies them in order to three 512 KB slots of VTCM (fast DSP memory) while HMX works.
-  It waits for DMA most of the time. Both vector threads take the heads of the attention and the channels of the vision head, so that DMA stops for a shorter time.
+  8-bit matrices need one HMX pass and two stores. GPTQ rounds their weights with the covariance of their inputs on recorded drives, and each row takes the scale with the smallest error.
+- The policy reads 30 MB of weights per frame. DMA copies them in order to three 512 KB slots of VTCM (fast DSP memory) while HMX works.
+  Both vector threads take the heads of the attention and the channels of the vision head. One thread converts the output tiles of a matrix while HMX works on the next tile.
+- The parameters of the policy leave the cache between frames. Without a prefetch, each layer norm waits for DDR.
+- Sums over the lanes of a vector leave the result in all lanes. A move from a vector to a scalar register stops the core, and so does a scalar read of data that HVX wrote.
 - Driver monitoring: the DSP scales the camera image. The transform has no rotation, so each line and each column has one source. The first layer sees 12 x 12 pixels every 8 pixels.
+  Both vector threads scale the image rows into a ring and make the patches of the next part while HMX works on the current one.
 - Both models need all of VTCM. `hexagond` runs one call at a time, and the driving model goes first.
 
 ## HMX rules (v68)

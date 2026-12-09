@@ -2,9 +2,6 @@
 #pragma once
 #include "float.h"
 enum { FEATURE = 512, HISTORY = 129, TOKENS = 9, OUTPUTS = 2580 };
-// Parameters in execution order, outside of the weight stream.
-static const float *params;
-static const V *take_params(int floats) { const V *p = (const V *)params; params += floats; return p; }
 static const V *gelu_erf, *gelu_tanh, *silu, *logistic;          // curve tables
 typedef float Row[FEATURE] __attribute__((aligned(128)));
 static struct {
@@ -49,16 +46,17 @@ static void head_part(int worker, int h) {
   }
   for (int i = 0; i < TOKENS; i++) {
     const V *a = (const V *)(wide[i] + h * 64);
-    float s[TOKENS], top = -1e30f, sum = 0;
+    V s[TOKENS], top = F(-1e30f), sum = Q6_V_vzero();      // each score in all lanes
     for (int j = 0; j <= i; j++) {
       const V *b = (const V *)(wide[j] + 512 + h * 64);
-      s[j] = total(Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(a[0], b[0]), Q6_Vqf32_vmpy_VsfVsf(a[1], b[1]))) * 0.125f;
-      if (s[j] > top) top = s[j];
+      s[j] = mulf(lanes_sum(Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(a[0], b[0]), Q6_Vqf32_vmpy_VsfVsf(a[1], b[1]))), F(0.125f));
+      top = Q6_Vsf_vmax_VsfVsf(top, s[j]);
     }
-    for (int j = 0; j <= i; j++) sum += s[j] = expf(s[j] - top);
+    for (int j = 0; j <= i; j++) { s[j] = exponential(subf(s[j], top)); sum = Q6_Vqf32_vadd_Vqf32Vsf(sum, s[j]); }
+    const V inverse = reciprocal(SF(sum));
     V v0 = Q6_V_vzero(), v1 = v0;
     for (int j = 0; j <= i; j++) {
-      const V *v = (const V *)(wide[j] + 1024 + h * 64), g = F(s[j] / sum);
+      const V *v = (const V *)(wide[j] + 1024 + h * 64), g = mulf(s[j], inverse);
       v0 = Q6_Vqf32_vadd_Vqf32Vqf32(v0, Q6_Vqf32_vmpy_VsfVsf(v[0], g)); v1 = Q6_Vqf32_vadd_Vqf32Vqf32(v1, Q6_Vqf32_vmpy_VsfVsf(v[1], g));
     }
     ((V *)(queries[i] + h * 64))[0] = SF(v0); ((V *)(queries[i] + h * 64))[1] = SF(v1);

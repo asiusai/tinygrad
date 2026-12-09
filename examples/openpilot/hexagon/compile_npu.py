@@ -302,25 +302,34 @@ class Stream:
     self.chunks: list[bytes] = []
     self.params: list[np.ndarray] = []
 
-  def matrix(self, w, bias=None):
-    """w: (outputs, inputs)"""
+  def matrix(self, w, bias=None, q8=None):
+    """w: (outputs, inputs). q8: (weights, step of each row) with 8 bits, from quantize_policy.py. Otherwise the weights get 16 bits.
+    The DSP reads the number of weight planes from the parameters."""
     n, k = w.shape
     w = np.pad(w.astype(np.float64), ((0, -n % 32), (0, -k % 64)))
     bias = np.zeros(len(w), np.float32) if bias is None else np.pad(bias.astype(np.float32), (0, -n % 32))
-    step = np.maximum(np.abs(w).max(1), 1e-12) / 32639
-    q = np.round(w / step[:, None]).astype(np.int64)
-    low = (q + 128) % 256 - 128
-    high = (q - low) // 256
     nt, kt = w.shape[0] // 32, w.shape[1] // 32
+    if q8 is None:
+      step = np.maximum(np.abs(w).max(1), 1e-12) / 32639
+      q = np.round(w / step[:, None]).astype(np.int64)
+      low = (q + 128) % 256 - 128
+      high = (q - low) // 256
+      scale, planes = step * 256, [weight_tiles(high), weight_tiles(low)]
+    else:
+      # One pass of the matrix engine: the 8-bit weights take the place of the high bytes.
+      high = np.pad(q8[0].astype(np.int64), ((0, -n % 32), (0, -k % 64)))
+      low, scale = np.zeros_like(high), np.pad(q8[1].astype(np.float64), (0, -n % 32), constant_values=1.0)
+      planes = [weight_tiles(high)]
 
     def words(e, b):
       return np.stack([np.full(len(w), e << 10, np.int64), b], 1).reshape(nt, 32, 2).transpose(0, 2, 1)
     sets = [words(7, -128 * high.sum(1) + (1 << 24)), words(16, -128 * high.sum(1)), words(11, -128 * low.sum(1) + (1 << 20))]
-    tail = np.concatenate([np.concatenate(sets, 1).astype(np.int32).reshape(nt, -1).view(np.float32), (step * 256).astype(np.float32).reshape(nt, 32),
+    tail = np.concatenate([np.concatenate(sets, 1).astype(np.int32).reshape(nt, -1).view(np.float32), scale.astype(np.float32).reshape(nt, 32),
                            bias.reshape(nt, 32)], 1)
-    planes = np.stack([weight_tiles(high), weight_tiles(low)], 1).reshape(nt, -1)
-    per = SLOT // (kt * 2048 + 1024)
-    self.chunks += [planes[i:i + per].tobytes() + tail[i:i + per].tobytes() for i in range(0, nt, per)]
+    tiles = np.stack(planes, 1).reshape(nt, -1)
+    per = SLOT // (kt * 1024 * len(planes) + 1024)
+    self.chunks += [tiles[i:i + per].tobytes() + tail[i:i + per].tobytes() for i in range(0, nt, per)]
+    self.add([len(planes)])
 
   def add(self, *values):
     for v in values:
@@ -340,6 +349,10 @@ def pack(magic, layers, stream, *extra):
 
 
 # ***** driving model *****
+
+# The matrices with 8-bit weights (quantize_policy.py): all of the policy. On 6 drives the error of all outputs rose from 0.064 % to 0.114 %
+# (only the transformers and the on policy: 0.064 %), and the driving model became 0.65 ms faster. The vision head keeps 16 bits.
+EIGHT_BIT = r'(off_policy|on_policy|point_policy)\.'
 
 # The ONNX exporter renamed and transposed some weights.
 RENAMED = {f'{side}.temporal_summarizer.{name}': f'val_{value}' for side, values in (('off_policy', (254, 255, 258, 259, 273, 276)),
@@ -390,7 +403,8 @@ def driving(w, calibration):
     return w[RENAMED[name]].T if name in RENAMED else w[name + '.weight']
 
   def matrix(name):
-    stream.matrix(weight(name), w.get(name + '.bias'))
+    q8 = (calibration[f'q8.{name}'], calibration[f'step8.{name}']) if f'q8.{name}' in calibration else None
+    stream.matrix(weight(name), w.get(name + '.bias'), q8)
 
   def norm(name):
     stream.add(w[name + '.weight'], w[name + '.bias'])

@@ -4,11 +4,12 @@
 enum { DM_OUTPUTS = 553, DM_WIDTH = 1440, DM_HEIGHT = 960, LINE = 12 };        // LINE: vectors per image line
 // columns: the camera pixel of each pixel, minus the base of its vector. rows: the camera line of each line, or -1 outside of the image.
 typedef struct { uint8_t columns[LINE * 128]; int base[LINE], rows[DM_HEIGHT], stop, stride; float calibration[3]; } Camera;
-static struct { uint8_t *model, *layers; unsigned size, loaded; const float *params; const V *gelu; const uint8_t *chunks; const uint32_t *sizes; int count; } D;
+static struct { uint8_t *model, *layers; unsigned size, loaded, param_bytes; const float *params; const V *gelu; const uint8_t *chunks; const uint32_t *sizes; int count; } D;
 
 // ***** first layer *****
-static struct { const Camera *camera; const uint8_t *image; V *lines, *columns; int y; } patch;
-static V *line_of(int row) { return patch.lines + row % 16 * (LINE + 1) + 1; }    // one vector on the left for the border
+enum { DM_ROWS = 120, RING = 32 };      // output rows, and scaled lines in memory
+static struct { const Camera *camera; const uint8_t *image; V *lines, *slot[2]; } patch;
+static V *line_of(int row) { return patch.lines + row % RING * (LINE + 1) + 1; }    // one vector on the left for the border
 // One line of the scaled image. Each vector reads at most 128 camera pixels.
 static __attribute__((noinline)) void scale_line(int row) {
   const Camera *c = patch.camera;
@@ -22,10 +23,9 @@ static __attribute__((noinline)) void scale_line(int row) {
   }
 }
 // Input columns of one output row: site x sees the pixels 8x-4..8x+11 of 12 lines. Part i: 4 lines, and the first or the last 8 pixels. Code = pixel << 8.
-static __attribute__((noinline)) void patch_part(int worker, int i) {
+static __attribute__((noinline)) void patch_part(int y, int i, V *out) {
   const V none = Q6_V_vzero();
-  const int first = 8 * patch.y - 4 + i % 3 * 4;
-  V *out = patch.columns;
+  const int first = 8 * y - 4 + i % 3 * 4;
   for (int v = 0; v < LINE; v++) {
     V x[4];
     for (int r = 0; r < 4; r++) {
@@ -42,26 +42,65 @@ static __attribute__((noinline)) void patch_part(int worker, int i) {
     V *o = out + (v / 2 * 6 + i) * 16 + v % 2 * 8;
     for (int p = 0; p < 4; p++) { VV w = Q6_W_vshuff_VVR(u[p], none, -1); o[2 * p] = Q6_V_lo_W(w); o[2 * p + 1] = Q6_V_hi_W(w); }
   }
-  (void)worker;
+}
+// Both vector threads make the parts of the next rows while the matrix engine works on a row. Part k: row k / 6, part k % 6.
+// A part needs the scaled lines of its row and a free slot: two rows have slots.
+static struct { int scaled, used, next, done[DM_ROWS]; } rows;
+static int claim_part(void) {
+  for (int k = LOAD(rows.next); k < DM_ROWS * 6;) {
+    if (k / 6 >= LOAD(rows.scaled) || k / 6 >= LOAD(rows.used) + 2) return -1;
+    if (__atomic_compare_exchange_n(&rows.next, &k, k + 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return k;
+  }
+  return -1;
+}
+static void make_part(int k) {
+  patch_part(k / 6, k % 6, patch.slot[k / 6 % 2]);
+  __asm__ volatile("{ syncht }" : : : "memory");
+  __atomic_fetch_add(&rows.done[k / 6], 1, __ATOMIC_RELEASE);
+}
+static void parts_worker(int worker, int index) {
+  (void)worker; (void)index;
+  while (LOAD(rows.next) < DM_ROWS * 6) {
+    const int k = claim_part();
+    if (k >= 0) make_part(k); else __asm__ volatile("{ pause(#8) }");
+  }
+}
+static void scale_row(int y) {           // the lines 8y..8y+7. Prefetch the camera lines of the next row
+  const Camera *c = patch.camera;
+  if (y + 1 < DM_ROWS) {
+    const int *next = c->rows + 8 * y + 8; int last = 7;
+    while (last && next[last] < 0) last--;
+    if (next[0] >= 0) Q6_l2fetch_AP((void *)(patch.image + next[0] * c->stride), ((uint64_t)c->stride << 32) | ((unsigned)c->stride << 16) | (next[last] - next[0] + 1));
+  }
+  for (int i = 0; i < 8; i++) scale_line(8 * y + i);
+  __asm__ volatile("{ syncht }" : : : "memory");
+  __atomic_store_n(&rows.scaled, y + 1, __ATOMIC_RELEASE);
 }
 static void first_layer(const Camera *camera, const uint8_t *image, V *out, V *space) {
   const V *bias = section(4), *w = section(6 * 16);
   // HMX tiles start at 2 KB boundaries: weights, the scratch tile, input columns.
   V *wv = (V *)(((uintptr_t)space + 2047) & ~2047u);
-  scratch = wv + 6 * 16; patch.columns = scratch + 16;
-  V *bv = patch.columns + 6 * 6 * 16; patch.lines = bv + 4;
+  scratch = wv + 6 * 16; patch.slot[0] = scratch + 16; patch.slot[1] = patch.slot[0] + 6 * 6 * 16;
+  V *bv = patch.slot[1] + 6 * 6 * 16; patch.lines = bv + 4;
   load(wv, w, 6 * 16); load(bv, bias, 4);
   patch.camera = camera; patch.image = image;
-  for (int i = 0; i < 16; i++) patch.lines[i * (LINE + 1)] = Q6_V_vzero();
-  for (int y = 0; y < 120; y++) {
-    // Row y needs the lines 8y-4..8y+7. Row y-1 made all lines before 8y.
-    patch.y = y;
-    const int *next = camera->rows + 8 * y + 8; int last = 7;
-    if (y < 119) { while (last && next[last] < 0) last--; if (next[0] >= 0) Q6_l2fetch_AP((void *)(image + next[0] * camera->stride), ((uint64_t)camera->stride << 32) | ((unsigned)camera->stride << 16) | (next[last] - next[0] + 1)); }
-    for (int i = 0; i < 8; i++) scale_line(8 * y + i);
-    together(patch_part, 6);
-    pointwise(patch.columns, (const uint8_t *)wv, (const uint32_t *)bv, 0, out + y * 6 * 16, scratch, 6, 6, 1);
+  for (int i = 0; i < RING; i++) patch.lines[i * (LINE + 1)] = Q6_V_vzero();
+  // Row y needs the lines 8y-4..8y+7. While the rows y-1 and y are in work, the ring keeps the lines from 8y-16.
+  rows.scaled = rows.used = rows.next = 0;
+  for (int y = 0; y < DM_ROWS; y++) rows.done[y] = 0;
+  scale_row(0);
+  start(parts_worker);
+  for (int y = 0; y < DM_ROWS; y++) {
+    if (y + 1 < DM_ROWS) scale_row(y + 1);
+    while (LOAD(rows.done[y]) < 6) {
+      const int k = claim_part();
+      if (k >= 0) make_part(k); else __asm__ volatile("{ pause(#8) }");
+    }
+    pointwise(patch.slot[y % 2], (const uint8_t *)wv, (const uint32_t *)bv, 0, out + y * 6 * 16, scratch, 6, 6, 1);
+    __asm__ volatile("{ syncht }" : : : "memory");
+    __atomic_store_n(&rows.used, y + 1, __ATOMIC_RELEASE);
   }
+  settle();
 }
 
 // ***** 3 x 3 filters, stride 2, 32 input channels *****
@@ -109,19 +148,10 @@ static void border(V *x, int height, int width, int padded, int channel_tiles, i
     }
   }
 }
-static __attribute__((noinline)) void depthwise5(const V *s, V *d, const V *w, const DepthwiseChannels *c, V *l, int h, int wd, int n, int r0, int r1) { depthwise(s, d, w, c, l, h, wd, n, 1, 5, r0, r1); }
-static __attribute__((noinline)) void strided5(int worker, int o) { strided(job.in, job.out, job.height, job.width, job.channel_tiles, 1, 5, o); (void)worker; }
-static void rows_part(int worker, int i) {
-  V *line = scratch + 16 + 128 * worker;
-  const int end = 2 * i + 2 < job.height ? 2 * i + 2 : job.height;
-  if (job.taps == 5) depthwise5(job.in, job.out, job.weights, job.channels, line, job.height, job.width, job.channel_tiles, 2 * i, end);
-  else depthwise3(job.in, job.out, job.weights, job.channels, line, job.height, job.width, job.channel_tiles, 1, 2 * i, end);
-}
 static void filter_channels(V *in, V *out, int height, int width, int padded, int channel_tiles, int taps, int stride) {
-  job.in = in; job.out = out; job.height = height; job.width = padded; job.channel_tiles = channel_tiles; job.times = 1; job.taps = taps;
-  job.channels = local(channel_tiles * 3, 0); job.weights = local(channel_tiles * taps * (taps + 1), channel_tiles * 3);
+  dw_params(channel_tiles, taps);
   border(in, height, width, padded, channel_tiles, taps);
-  if (stride == 2) together(taps == 5 ? strided5 : strided3, channel_tiles); else together(rows_part, (height + 1) / 2);
+  dw_filter(in, out, height, padded, channel_tiles, 1, taps, stride);
 }
 static void gelu_sites(int worker, int i) {
   const int n = job.tiles, from = n * i / 8, to = n * (i + 1) / 8;
@@ -209,7 +239,7 @@ static int prepare_monitoring(void) {
   uint8_t *p = D.model + 128;
   D.layers = p; p += h[1];
   D.gelu = (const V *)p + 4; p += h[2];          // the second curve
-  D.params = (const float *)p; p += h[3];
+  D.params = (const float *)p; D.param_bytes = h[3]; p += h[3];
   D.sizes = (const uint32_t *)p; D.count = h[4]; p += h[5];
   D.chunks = p;
   for (uint8_t *q = p; q < D.model + D.size; q += 32) __asm__ volatile("dccleaninva(%0)" : : "r"(q) : "memory");
@@ -229,7 +259,7 @@ static int run_monitoring(Arg *a) {
   V *r = monitoring_layers(&camera, a[1].b.p, camera.stop, &vectors);
   team_stop(); mark();
   if (!camera.stop) {
-    params = D.params; engine = S.vtcm + 12288 + 1024; stream.vtcm = (uint8_t *)S.vtcm;
+    params = D.params; engine = S.vtcm + 12288 + 1024; stream.vtcm = (uint8_t *)S.vtcm; prefetch(params, D.param_bytes);
     static V last[3 * 30 * 16];                  // the weight stream uses the memory of the tensor
     for (int i = 0; i < 3 * 30 * 16; i++) last[i] = r[i];
     stream_start(D.chunks, D.sizes, D.count);
