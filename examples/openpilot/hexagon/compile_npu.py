@@ -10,6 +10,7 @@ import base64
 import hashlib
 import json
 import pickle
+import re
 from math import erfc, pi
 from pathlib import Path
 
@@ -350,9 +351,9 @@ def pack(magic, layers, stream, *extra):
 
 # ***** driving model *****
 
-# The matrices with 8-bit weights (quantize_policy.py): all of the policy. On 6 drives the error of all outputs rose from 0.064 % to 0.114 %
-# (only the transformers and the on policy: 0.064 %), and the driving model became 0.65 ms faster. The vision head keeps 16 bits.
-EIGHT_BIT = r'(off_policy|on_policy|point_policy)\.'
+# The matrices with 8-bit weights (quantize_policy.py): the policy without its encoders. The encoders of desire, traffic side and delays keep 16 bits.
+# The vision head keeps 16 bits too.
+EIGHT_BIT = r'(off_policy|on_policy|point_policy)\.(?!.*encoder)'
 
 # The ONNX exporter renamed and transposed some weights.
 RENAMED = {f'{side}.temporal_summarizer.{name}': f'val_{value}' for side, values in (('off_policy', (254, 255, 258, 259, 273, 276)),
@@ -403,7 +404,7 @@ def driving(w, calibration):
     return w[RENAMED[name]].T if name in RENAMED else w[name + '.weight']
 
   def matrix(name):
-    q8 = (calibration[f'q8.{name}'], calibration[f'step8.{name}']) if f'q8.{name}' in calibration else None
+    q8 = (calibration[f'q8.{name}'], calibration[f'step8.{name}']) if f'q8.{name}' in calibration and re.match(EIGHT_BIT, name) else None
     stream.matrix(weight(name), w.get(name + '.bias'), q8)
 
   def norm(name):
