@@ -29,9 +29,8 @@ The driving model has steered a car. Driver monitoring was only tested with reco
 
 ## Use
 
-Use [asiusai/openpilot](https://github.com/asiusai/openpilot) on a Dragon. The model files for the DSP are on
-[Hugging Face](https://huggingface.co/karelnagel/openpilot-npu): openpilot's `hexagond` downloads the ones that its `models/driving_npu/models.json` names.
-`hexagond` owns the DSP session. modeld and dmonitoringmodeld connect to it. Until the files are there, the GPU runs both models.
+Use [asiusai/openpilot](https://github.com/asiusai/openpilot) on a Dragon. The model files for the DSP are Git LFS files in its `models/driving_npu`,
+with their hashes in `models.json`. `hexagond` owns the DSP session. modeld and dmonitoringmodeld connect to it.
 
 The conversion runs on a PC:
 
@@ -40,7 +39,7 @@ The conversion runs on a PC:
 | `export_images.py` | Camera planes of recorded segments, as modeld makes them: windows for the calibrations, drives for the 8-bit weights and the tests. In openpilot's Python environment |
 | `calibrate.py` | Make a calibration file from the windows: activation ranges and offset corrections. It also computes the exact results of each DSP layer |
 | `quantize_policy.py` | Add the 8-bit weights of the policy to the calibration file. Needs onnx and onnxruntime |
-| `compile_npu.py` | Convert the ONNX file that belongs to a calibration file, and write its address and hashes to `models.json`. Needs only NumPy |
+| `compile_npu.py` | Convert the ONNX file that belongs to a calibration file, and write the model file and its hashes to openpilot. Needs only NumPy |
 | `score.py` | Compare the outputs of the DSP on test drives with full precision |
 | `dsp/model.dsp`, `dsp/` | The DSP program and its source |
 | openpilot: `check_npu.py` | On a device: compare the NPU and the GPU with full precision on its recordings, measure time and power, and run the test drives for `score.py` |
@@ -62,7 +61,7 @@ Make the conversion for each new model in the same change that adds its ONNX fil
    python3 export_images.py monitoring MONITORING SEGMENT...
    ```
 2. If `calibrate.py` reports a new structure: change the functions at the end of `compile_npu.py`, and the same sequence of layers in `dsp/model.c`, `dsp/policy.h` or `dsp/monitoring.h`. Then use `--new-structure`.
-3. Make the calibrations. Each one starts from the file of the model before, which is on Hugging Face next to its model file:
+3. Make the calibrations. Each one starts from the file of the model before: `driving_calibration.npz` and `monitoring_calibration.npz` in openpilot's `models/driving_npu`:
 
    ```bash
    python3 calibrate.py driving driving_supercombo.onnx driving-calibration.npz WINDOWS/*.npz
@@ -73,15 +72,16 @@ Make the conversion for each new model in the same change that adds its ONNX fil
    ```bash
    python3 quantize_policy.py driving_supercombo.onnx driving-calibration.npz DRIVES/*.npz --test TEST/*/*.npz
    ```
-5. Convert, and upload the files of FILES to `compile_npu.URL`:
+5. Convert. The model files, the calibration files and `models.json` go to openpilot:
 
    ```bash
-   python3 compile_npu.py driving driving_supercombo.onnx driving-calibration.npz FILES OPENPILOT/selfdrive/modeld/models/driving_npu/models.json
-   python3 compile_npu.py monitoring dmonitoring_model.onnx monitoring-calibration.npz FILES OPENPILOT/selfdrive/modeld/models/driving_npu/models.json
+   python3 compile_npu.py driving driving_supercombo.onnx driving-calibration.npz OPENPILOT/selfdrive/modeld/models/driving_npu
+   python3 compile_npu.py monitoring dmonitoring_model.onnx monitoring-calibration.npz OPENPILOT/selfdrive/modeld/models/driving_npu
    ```
 6. On a device with this openpilot: `tests/npu_layers.py`, `check_npu.py`, and one hour of `tests/npu_drive.py`. Then the test drives of all sources:
    `check_npu.py --drives OUTPUTS TEST/*/*.npz` on the device, and `score.py driving_supercombo.onnx OUTPUTS TEST/*/*.npz` on the PC.
-7. Commit `models.json` together with the ONNX file. `tests/test_npu_models.py` fails when they do not belong together.
+7. Commit the files of `models/driving_npu` together with the ONNX file. `tests/test_npu_models.py` fails when they do not belong together.
+   The push uploads the LFS files.
 
 What the data must cover. Each of these was a real error:
 

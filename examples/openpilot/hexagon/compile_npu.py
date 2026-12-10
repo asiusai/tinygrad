@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
-"""Convert the stock ONNX models for the Hexagon DSP, on a PC: compile_npu.py driving|monitoring MODEL.onnx CALIBRATION.npz FOLDER PINS.json
+"""Convert the stock ONNX models for the Hexagon DSP, on a PC: compile_npu.py driving|monitoring MODEL.onnx CALIBRATION.npz FOLDER
 
 The weights keep their values: they become 16-bit integers in the memory layout of the DSP program, or the 8-bit integers of quantize_policy.py.
 The calibration file has the activation ranges of each layer from recorded drives, and small offset corrections.
 It belongs to one ONNX file. Any other file is an error: each new model needs its own calibration and tests.
-FOLDER gets the model file and a copy of the calibration file. Upload both to URL. PINS.json is openpilot's models/driving_npu/models.json:
-it gets their addresses and hashes.
+FOLDER is openpilot's models/driving_npu. It gets the model file, a copy of the calibration file, and the hashes in models.json.
 """
 import argparse
 import base64
@@ -17,8 +16,6 @@ from math import erfc, pi
 from pathlib import Path
 
 import numpy as np
-
-URL = 'https://huggingface.co/karelnagel/openpilot-npu/resolve/main/'       # the folder of the model files
 
 # ***** ONNX *****
 
@@ -566,27 +563,21 @@ def convert(name, source, calibration):
                  'output_slices': {k: [v.start, v.stop] for k, v in slices.items()}}
 
 
-def publish(folder, pins, name, model, info, calibration=None):
-  """Write a model file (and its calibration file) with its hash in the name, and its description to the pin file."""
-  files = {'': (f'{name}-{info["model_sha256"][:12]}.bin', model)}
+def publish(folder, name, model, info, calibration=None):
+  """Write a model file (and its calibration file) to openpilot's models/driving_npu, and its description to models.json."""
+  (folder / f'{name}.bin').write_bytes(model)
   if calibration is not None:
-    files['calibration_'] = (f'{name}-calibration-{hashlib.sha256(calibration).hexdigest()[:12]}.npz', calibration)
-  folder.mkdir(parents=True, exist_ok=True)
-  entry = {'source_sha256': info['source_sha256']}
-  for key, (file, data) in files.items():
-    (folder / file).write_bytes(data)
-    entry |= {key + 'url': URL + file, key + 'size': len(data), (key or 'model_') + 'sha256': hashlib.sha256(data).hexdigest()}
-  entry['output_slices'] = info['output_slices']
-  found = json.loads(pins.read_bytes()) if pins.is_file() else {}
-  text = json.dumps({**found, name: entry}, indent=2)
+    (folder / f'{name}_calibration.npz').write_bytes(calibration)
+  pins = folder / 'models.json'
+  text = json.dumps({**(json.loads(pins.read_bytes()) if pins.is_file() else {}), name: info}, indent=2)
   pins.write_text(re.sub(r'\[\s+(\d+),\s+(\d+)\s+\]', r'[\1, \2]', text) + '\n')
-  print(f'{folder / files[""][0]}: {len(model) / 1e6:.1f} MB')
+  print(f'{folder / name}.bin: {len(model) / 1e6:.1f} MB')
 
 
 if __name__ == '__main__':
   parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
   parser.add_argument('name', choices=('driving', 'monitoring'))
-  for argument in ('onnx', 'calibration', 'folder', 'pins'):
+  for argument in ('onnx', 'calibration', 'folder'):
     parser.add_argument(argument, type=Path)
   args = parser.parse_args()
   with np.load(args.calibration) as data:
@@ -594,4 +585,4 @@ if __name__ == '__main__':
       model, info = convert(args.name, args.onnx, dict(data))
     except ValueError as error:
       parser.exit(1, f'{error}\n')
-  publish(args.folder, args.pins, args.name, model, info, args.calibration.read_bytes())
+  publish(args.folder, args.name, model, info, args.calibration.read_bytes())

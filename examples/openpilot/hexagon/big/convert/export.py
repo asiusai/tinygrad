@@ -1,7 +1,6 @@
-"""Write the integer network for the DSP program: export.py big_driving_tinygrad.pkl FOLDER PINS.json
+"""Write the integer network for the DSP program: export.py big_driving_tinygrad.pkl FOLDER
 
-Needs weights.pt, vision.pt, policy.pt and heads.pt. FOLDER gets the model file: upload it to compile_npu.URL.
-PINS.json is openpilot's models/driving_npu/models.json: it gets the address and the hash."""
+Needs weights.pt, vision.pt, policy.pt and heads.pt. FOLDER is openpilot's models/driving_npu: it gets big.bin, and the hashes in models.json."""
 
 import hashlib, sys
 from pathlib import Path
@@ -251,7 +250,7 @@ def policy(f, P, w, narrow_weights):
   return offsets
 
 
-def main(source, folder, pins):
+def main(source, folder):
   load = lambda name: torch.load(name, map_location='cpu', weights_only=False)
   V, P = load('vision.pt'), load('policy.pt')
   f = File()
@@ -261,7 +260,7 @@ def main(source, folder, pins):
   f.offsets = policy(f, P, load('weights.pt'), load('heads.pt'))
   model = f.tobytes()
   info = {'source_sha256': hashlib.sha256(Path(source).read_bytes()).hexdigest(), 'model_sha256': hashlib.sha256(model).hexdigest(), 'output_slices': SLICES}
-  npu.publish(Path(folder), Path(pins), 'big', model, info)
+  npu.publish(Path(folder), 'big', model, info)
 
 
 if __name__ == '__main__':
