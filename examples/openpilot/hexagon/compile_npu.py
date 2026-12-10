@@ -4,7 +4,7 @@
 The weights keep their values: they become 16-bit integers in the memory layout of the DSP program, or the 8-bit integers of quantize_policy.py.
 The calibration file has the activation ranges of each layer from recorded drives, and small offset corrections.
 It belongs to one ONNX file. Any other file is an error: each new model needs its own calibration and tests.
-FOLDER is openpilot's submodule npu_models_repo. It gets the model file, a copy of the calibration file, and the hashes in models.json.
+FOLDER is openpilot's selfdrive/modeld/models/driving_npu. It gets the model file, a copy of the calibration file, and the hashes in models.json.
 """
 import argparse
 import base64
@@ -564,7 +564,7 @@ def convert(name, source, calibration):
 
 
 def publish(folder, name, model, info, calibration=None):
-  """Write a model file (and its calibration file) to openpilot's npu_models_repo, and its description to models.json."""
+  """Write a model file (and its calibration file) to openpilot's models/driving_npu, and its description to models.json."""
   (folder / f'{name}.bin').write_bytes(model)
   if calibration is not None:
     (folder / f'{name}_calibration.npz').write_bytes(calibration)

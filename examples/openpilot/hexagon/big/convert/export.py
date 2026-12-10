@@ -1,6 +1,6 @@
 """Write the integer network for the DSP program: export.py big_driving_tinygrad.pkl FOLDER
 
-Needs weights.pt, vision.pt, policy.pt and heads.pt. FOLDER is openpilot's submodule npu_models_repo: it gets big.bin, and the hashes in models.json."""
+Needs weights.pt, vision.pt, policy.pt and heads.pt. FOLDER is openpilot's selfdrive/modeld/models/driving_npu: it gets big.bin, and the hashes in models.json."""
 
 import hashlib, sys
 from pathlib import Path
