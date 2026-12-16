@@ -1,0 +1,140 @@
+# Openpilot Driver Monitoring model written in tinygrad using Hexagon v68 custom kernels.
+# Loads weights directly from monitoring.safetensors into 1 arena + 1 DMA stream and compiles into 1 HCQ2 batch.
+from __future__ import annotations
+import numpy as np
+from tinygrad import Tensor, TinyJit
+from extra.hexagon.layout import (
+  read_safetensors, fields, assemble, chunk_size, WeightArena,
+  pack_pointwise, pack_depthwise, pack_gelu_channels, pack_matrix_f32,
+)
+from extra.hexagon.dm_ops import (
+  dm_camera_stem, dm_conv3x3_s2_gelu, dm_pw_gelu, dm_inverted_block,
+  dm_final_pool, dm_head_stream_start, dm_head_linear_stream,
+  dm_concat_calib, dm_pad_544_to_576, dm_pack_output,
+)
+
+# Inverted-bottleneck backbone architecture: (name, start_k, wide_tiles, mid_k, stride, out_tiles, residual)
+DM_BLOCKS = [
+  ("s2.b0", 5,  6, 5, 2, 3, False),
+  ("s2.b1", 0,  6, 3, 1, 3, True),
+  ("s2.b2", 0,  6, 3, 1, 3, True),
+  ("s2.b3", 0,  6, 3, 1, 3, True),
+  ("s2.b4", 0,  6, 3, 1, 3, True),
+  ("s2.b5", 3, 12, 0, 1, 3, True),
+  ("s3.b0", 3, 18, 3, 2, 4, False),
+  ("s3.b1", 5, 16, 5, 1, 4, True),
+  ("s3.b2", 0, 16, 5, 1, 4, True),
+  ("s3.b3", 0, 12, 5, 1, 4, True),
+  ("s3.b4", 0, 16, 3, 1, 4, True),
+  ("s3.b5", 0, 16, 3, 1, 4, True),
+]
+
+DM_HEAD_LAYERS = [
+  ("_vision._backbone.conv_head",  960, 1280, "gelu"),
+  ("_vision._backbone.classifier", 1280, 512, "none"),
+  ("heads.0.1",                    576,  832, "relu"),
+  ("heads.1.0",                    832,  544, "relu"),
+  ("heads.2.0",                    576,  320, "relu"),
+  ("heads.3",                      320,   64, "none"),
+]
+
+class DriverMonitoring:
+  """Openpilot Driver Monitoring model on Hexagon v68 DSP via tinygrad."""
+  def __init__(self, weights_path:str, device:str="DSP"):
+    ts, meta = read_safetensors(weights_path)
+    self.meta, self.device = meta, device
+    slot = meta["slot"]
+    ar = WeightArena()
+
+    # Shared LUT tables
+    self.tbl_off = ar.add(ts["gelu_table"])
+    self.gelu_curve_off = ar.add(np.ascontiguousarray(ts["curves"][128:256], np.float32))
+
+    # Stem layers (a0..a4)
+    self.a0_pw_off = ar.add(pack_pointwise(fields(ts, "a0")))
+    self.a0_gelu_off = ar.add(pack_gelu_channels(fields(ts, "a0_gelu")))
+    self.a1_pad_off = ar.add(ts["a1_input_zero"])
+    self.a1_pw_off = ar.add(pack_pointwise(fields(ts, "a1")))
+    self.a1_gelu_off = ar.add(pack_gelu_channels(fields(ts, "a1_gelu")))
+    self.a2_pw_off = ar.add(pack_pointwise(fields(ts, "a2")))
+    self.a2_gelu_off = ar.add(pack_gelu_channels(fields(ts, "a2_gelu")))
+    self.a3_pad_off = ar.add(ts["a3_input_zero"])
+    self.a3_pw_off = ar.add(pack_pointwise(fields(ts, "a3")))
+    self.a3_gelu_off = ar.add(pack_gelu_channels(fields(ts, "a3_gelu")))
+    self.a4_pw_off = ar.add(pack_pointwise(fields(ts, "a4")))
+    self.a4_gelu_off = ar.add(pack_gelu_channels(fields(ts, "a4_gelu")))
+
+    # 12 inverted-bottleneck blocks
+    self.blocks = []
+    for name, start_k, wide_ch, mid_k, stride, out_ch, residual in DM_BLOCKS:
+      self.blocks.append({
+        "cfg": (start_k, wide_ch, mid_k, stride, out_ch, residual),
+        "start_off": ar.add(pack_depthwise(fields(ts, f"{name}.start"))) if start_k else 0,
+        "exp_off": ar.add(pack_pointwise(fields(ts, f"{name}.exp"))),
+        "exp_gelu_off": ar.add(pack_gelu_channels(fields(ts, f"{name}.exp_gelu"))),
+        "mid_off": ar.add(pack_depthwise(fields(ts, f"{name}.mid"))) if mid_k else 0,
+        "mid_gelu_off": ar.add(pack_gelu_channels(fields(ts, f"{name}.mid_gelu"))) if mid_k else 0,
+        "out_off": ar.add(pack_pointwise(fields(ts, f"{name}.out"))),
+      })
+
+    # Final conv + pool params
+    self.last_pw_off = ar.add(pack_pointwise(fields(ts, "last")))
+    self.last_gelu_off = ar.add(pack_gelu_channels(fields(ts, "last_gelu")))
+    hi = fields(ts, "head.inputs")
+    self.pool_steps_off = ar.add(np.ascontiguousarray(hi["0"], np.float32))
+    self.pool_zero_off = ar.add(np.ascontiguousarray(hi["1"], np.float32))
+    self.angles_off = ar.add(np.pad(np.ascontiguousarray(hi["2"], np.float32), (0, 32 - len(hi["2"]))))
+    self.arena = Tensor(ar.to_numpy(), device=device).realize()
+
+    # Float32 head weights packed into one continuous DMA stream (3 x 512 KiB VTCM ring)
+    chunks, self.head_bits = [], []
+    for name, _, _, _ in DM_HEAD_LAYERS:
+      f = fields(ts, name)
+      self.head_bits.append(16 if f["weight"].dtype == np.int16 else 8)
+      c, _ = pack_matrix_f32(f, slot=slot, planes_param=False)
+      chunks += c
+    self.head_sizes = Tensor(np.array([chunk_size(c) for c in chunks], dtype=np.uint32), device=device).realize()
+    self.head_chunks = Tensor(assemble([p for c in chunks for p in c]), device=device).realize()
+    self.head_chunk_count = len(chunks)
+
+    self._step = TinyJit(self._forward)
+
+  def _forward(self, cam:Tensor, pixels:Tensor) -> Tensor:
+    ar = self.arena
+    # 1. VTCM Stem (2xHVX + HMX)
+    s = dm_camera_stem(cam, pixels, ar, self.a0_pw_off, self.a0_gelu_off, self.tbl_off)
+    s = dm_conv3x3_s2_gelu(s, ar, self.a1_pad_off, self.a1_pw_off, self.a1_gelu_off, self.tbl_off, 0, 11520, 14400, 120, 192, 1, 3)
+    s = dm_pw_gelu(s, ar, self.a2_pw_off, self.a2_gelu_off, self.tbl_off, 11520, 0, 2880, 3008, 180, 1, 1, by_sites=1)
+    s = dm_conv3x3_s2_gelu(s, ar, self.a3_pad_off, self.a3_pw_off, self.a3_gelu_off, self.tbl_off, 0, 2880, 5040, 60, 96, 3, 10)
+    s = dm_pw_gelu(s, ar, self.a4_pw_off, self.a4_gelu_off, self.tbl_off, 2880, 0, 11520, 11904, 45, 3, 2, by_sites=1)
+
+    # 2. 12 Inverted-Bottleneck Blocks (VTCM ping-pong between offset 0 and 9600)
+    x_off, next_off = 0, 9600
+    h, w, padded, ch = 30, 45, 48, 2
+    for blk in self.blocks:
+      start_k, wide_ch, mid_k, stride, out_ch, residual = blk["cfg"]
+      s = dm_inverted_block(
+        s, ar, blk["start_off"], blk["exp_off"], blk["exp_gelu_off"], blk["mid_off"], blk["mid_gelu_off"], blk["out_off"],
+        self.tbl_off, x_off, next_off, h, w, padded, ch, start_k, wide_ch, mid_k, stride, out_ch, residual,
+      )
+      if mid_k and stride == 2: h, w, padded = (h + 1) // 2, (w + 1) // 2, padded // 2
+      ch = out_ch
+      x_off, next_off = next_off, x_off
+
+    # 3. Final pointwise + global average pool -> float32[960]
+    feat = dm_final_pool(s, ar, self.last_pw_off, self.last_gelu_off, self.tbl_off, self.pool_steps_off, self.pool_zero_off, x_off)
+
+    # 4. Float32 Head (continuous 3x512KB DMA stream, single-thread HVX + HMX)
+    ws = dm_head_stream_start(feat, self.head_chunks, self.head_sizes, self.head_chunk_count)
+    h1, ws = dm_head_linear_stream(feat, ws, 960, 1280, bits=self.head_bits[0], act="gelu", arena=ar, curve_off=self.gelu_curve_off)
+    emb, ws = dm_head_linear_stream(h1, ws, 1280, 512, bits=self.head_bits[1])
+    x = dm_concat_calib(emb, cam, ar, self.angles_off)
+    x, ws = dm_head_linear_stream(x, ws, 576, 832, bits=self.head_bits[2], act="relu")
+    x, ws = dm_head_linear_stream(x, ws, 832, 544, bits=self.head_bits[3], act="relu")
+    x = dm_pad_544_to_576(x)
+    x, ws = dm_head_linear_stream(x, ws, 576, 320, bits=self.head_bits[4], act="relu")
+    logits, ws = dm_head_linear_stream(x, ws, 320, 64, bits=self.head_bits[5])
+    return dm_pack_output(logits, emb)
+
+  def __call__(self, cam:Tensor, pixels:Tensor) -> Tensor:
+    return self._step(cam, pixels)
