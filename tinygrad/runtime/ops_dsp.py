@@ -236,13 +236,15 @@ class DSPRenderer(ClangRenderer):
 
 @uopfunc
 def dsp_submit(req:UOp, ret:UOp, fd:UOp) -> UOp:
-  # Block signals around FASTRPC_IOCTL_INVOKE so Ctrl+C cannot abort the ioctl mid-flight.
+  # Serialize exclusive CDSP VTCM+HMX batches across processes via flock on /dev/fastrpc-cdsp, with signals blocked across ioctl.
   all_set = UOp.placeholder((16,), dtypes.u64, addrspace=AddrSpace.REG)
   old_set = UOp.placeholder((16,), dtypes.u64, addrspace=AddrSpace.REG)
   s0 = UOp.native("sigfillset", dtype=dtypes.i32).call(all_set.index(0))
   s1 = UOp.native("pthread_sigmask", dtype=dtypes.i32).call(UOp.const(0, dtypes.i32), all_set.after(s0).index(0), old_set.index(0))
-  r0 = UOp.native("ioctl", dtype=dtypes.i32).call(fd, UOp.const(FASTRPC_IOCTL_INVOKE, dtypes.u32), req.after(s1).index(0))
-  s2 = UOp.native("pthread_sigmask", dtype=dtypes.i32).call(UOp.const(2, dtypes.i32), old_set.after(r0).index(0), UOp.const(0, dtypes.u64))
+  l0 = UOp.native("flock", dtype=dtypes.i32).call(fd.after(s1), UOp.const(2, dtypes.i32))
+  r0 = UOp.native("ioctl", dtype=dtypes.i32).call(fd, UOp.const(FASTRPC_IOCTL_INVOKE, dtypes.u32), req.after(l0).index(0))
+  l1 = UOp.native("flock", dtype=dtypes.i32).call(fd.after(r0), UOp.const(8, dtypes.i32))
+  s2 = UOp.native("pthread_sigmask", dtype=dtypes.i32).call(UOp.const(2, dtypes.i32), old_set.after(l1).index(0), UOp.const(0, dtypes.u64))
   return ret.after(s2).index(0).store(r0).sink()
 
 class DSPComputeQueue(HWQueue):
@@ -394,7 +396,7 @@ class DSPDevice(Compiled):
       self._listener.start()
 
       # Compile (or fetch from diskcache) and load resident dsp_runtime.so
-      rt_so = DSPCompiler(arch="v68").compile_runtime()
+      rt_so = DSPCompiler(arch="v68").compile_runtime(DSP_RUNTIME_C)
       self._images["tg_dsp_runtime.so"] = rt_so
       uri = b"file:///tg_dsp_runtime.so?tg_dsp_invoke&_modver=1.0&_dom=cdsp\0"
       res, err = bytearray(8), bytearray(255)
@@ -403,9 +405,12 @@ class DSPDevice(Compiled):
       if status != 0: raise RuntimeError(f"DSP cannot load runtime: {status:#x} {err.split(bytes(1))[0].decode(errors='replace')}")
       self.rt_handle = rt_h
 
-      # Power up HVX, HMX, DCVS v3 TURBO_PLUS, and verify 2 MiB VTCM availability
+      # Power up HVX, HMX, DCVS v3 TURBO_PLUS, and verify 2 MiB VTCM availability (serialized across processes)
       out_init = bytearray(24)
-      self._rpc_invoke(self.rt_handle, RT_INIT_ENGINE, [bytearray(struct.pack("<I", 2 << 20))], [out_init])
+      with _block_signals():
+        fcntl.flock(self.rpc_fd, fcntl.LOCK_EX)
+        try: self._rpc_invoke(self.rt_handle, RT_INIT_ENGINE, [bytearray(struct.pack("<I", 2 << 20))], [out_init])
+        finally: fcntl.flock(self.rpc_fd, fcntl.LOCK_UN)
       self.vtcm_va, self.vtcm_size, rc = struct.unpack("<QQq", out_init)
       if rc != 0: raise RuntimeError(f"DSP INIT_ENGINE failed: rc={rc}")
     except BaseException:
@@ -508,7 +513,10 @@ class DSPDevice(Compiled):
     if DSPDevice._active_pid == os.getpid(): DSPDevice._active_pid = None
     if self.rpc_fd >= 0:
       if self.rt_handle:
-        with contextlib.suppress(OSError): self._rpc_invoke(self.rt_handle, RT_CLOSE)
+        with contextlib.suppress(OSError), _block_signals():
+          fcntl.flock(self.rpc_fd, fcntl.LOCK_EX)
+          try: self._rpc_invoke(self.rt_handle, RT_CLOSE)
+          finally: fcntl.flock(self.rpc_fd, fcntl.LOCK_UN)
         with contextlib.suppress(OSError):
           self._rpc_invoke(LOADER, LOADER_CLOSE, [bytearray(struct.pack("II", self.rt_handle, 255))], [bytearray(8), bytearray(255)])
         self.rt_handle = 0

@@ -130,6 +130,7 @@ extern int compute_resource_attr_init_v2(void *attr, unsigned size, unsigned ver
 extern int compute_resource_attr_init(void *attr) __attribute__((weak));
 extern int compute_resource_attr_set_hmx_param(void *attr, unsigned char hmx) __attribute__((weak));
 extern int compute_resource_attr_set_vtcm_param_v2(void *attr, unsigned sz, unsigned min_sz, unsigned page_sz) __attribute__((weak));
+extern int compute_resource_attr_set_serialize(void *attr, unsigned char serialize) __attribute__((weak));
 extern unsigned compute_resource_acquire(void *attr, unsigned timeout_us) __attribute__((weak));
 extern int compute_resource_attr_get_vtcm_ptr_v2(void *attr, void **base, unsigned *sz) __attribute__((weak));
 extern int compute_resource_hmx_lock(unsigned grant) __attribute__((weak));
@@ -174,6 +175,7 @@ static int acquire_vtcm(unsigned vtcm_bytes, unsigned timeout_us) {
   if (!inited && compute_resource_attr_init) compute_resource_attr_init(attr);
   if (compute_resource_attr_set_hmx_param) compute_resource_attr_set_hmx_param(attr, 1);
   if (compute_resource_attr_set_vtcm_param_v2) compute_resource_attr_set_vtcm_param_v2(attr, vtcm_bytes, vtcm_bytes, vtcm_bytes);
+  if (compute_resource_attr_set_serialize) compute_resource_attr_set_serialize(attr, 1);
   if (!compute_resource_acquire || !(E.grant = compute_resource_acquire(attr, timeout_us))) return 2;
   void *base = 0;
   unsigned got_sz = 0;
