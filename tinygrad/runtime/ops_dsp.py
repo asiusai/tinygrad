@@ -1,270 +1,502 @@
 from __future__ import annotations
-import ctypes, os, mmap, tempfile, pathlib, array, threading, contextlib, subprocess, struct
-from tinygrad.device import BufferStorage, MMIOInterface, BufferSpec, Compiled, Allocator, Program
+import ctypes, os, mmap, tempfile, pathlib, threading, contextlib, subprocess, struct, fcntl, signal, shutil, time, hashlib
+from dataclasses import dataclass
+from tinygrad.device import BufferStorage, MMIOInterface, BufferSpec, Compiled, Allocator, Program, HCQ_RUNTIME_DEV
 from tinygrad.renderer import Compiler, TinyELF
 from tinygrad.dtype import dtypes, AddrSpace
-from tinygrad.uop.ops import Ops, UOp
-from tinygrad.helpers import getenv, round_up, mv_address, to_mv, cpu_objdump, system, DEBUG, suppress_finalizing, Target, unwrap
+from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo, uopfunc
+from tinygrad.helpers import getenv, round_up, mv_address, to_mv, cpu_objdump, system, DEBUG, suppress_finalizing, Target, unwrap, to_name, diskcache
 from tinygrad.renderer.cstyle import ClangRenderer
-from tinygrad.runtime.autogen import libc, qcom_dsp
+from tinygrad.engine.realize import get_call_kernel_args
+from tinygrad.runtime.support.hcq2 import HWQueue, unwrap_view, pack_args, patch, make_program
+from tinygrad.runtime.support.dsp_elf import link_hexagon_so
+from tinygrad.runtime.support.dsp_runtime import (
+  DSP_LD, DSP_CTX_HEADER, DSP_RUNTIME_C,
+  CMD_EXEC, CMD_SIGNAL, CMD_TIMESTAMP, CMD_WAIT, CMD_MEM_BARRIER,
+  FLAG_NEED_HVX, FLAG_MULTI_HVX,
+  RT_CLOSE, RT_INIT_ENGINE, RT_LOAD_KERNEL, RT_UNLOAD_KERNEL, RT_RUN_BATCH, RT_FLUSH_RANGE,
+)
 if getenv("IOCTL"): import extra.dsp.run # noqa: F401 # pylint: disable=unused-import
 
+# Mainline Linux FastRPC & DMA-BUF ioctls (/usr/include/misc/fastrpc.h)
+def _iowr(nr:int, size:int) -> int: return (3 << 30) | (size << 16) | (ord("R") << 8) | nr
+
+class FastrpcInvokeArg(ctypes.Structure):
+  _fields_ = [("ptr", ctypes.c_uint64), ("length", ctypes.c_uint64), ("fd", ctypes.c_int32), ("attr", ctypes.c_uint32)]
+
+class FastrpcInvoke(ctypes.Structure):
+  _fields_ = [("handle", ctypes.c_uint32), ("sc", ctypes.c_uint32), ("args", ctypes.c_uint64)]
+
+class FastrpcInitCreate(ctypes.Structure):
+  _fields_ = [("filelen", ctypes.c_uint32), ("filefd", ctypes.c_int32), ("attrs", ctypes.c_uint32), ("siglen", ctypes.c_uint32),
+              ("file", ctypes.c_uint64)]
+
+class FastrpcReqMmap(ctypes.Structure):
+  _fields_ = [("fd", ctypes.c_int32), ("flags", ctypes.c_uint32), ("vaddrin", ctypes.c_uint64), ("size", ctypes.c_uint64),
+              ("vaddrout", ctypes.c_uint64)]
+
+class FastrpcMemMap(ctypes.Structure):
+  _fields_ = [("version", ctypes.c_int32), ("fd", ctypes.c_int32), ("offset", ctypes.c_int32), ("flags", ctypes.c_uint32),
+              ("vaddrin", ctypes.c_uint64), ("length", ctypes.c_uint64), ("vaddrout", ctypes.c_uint64),
+              ("attrs", ctypes.c_int32), ("reserved", ctypes.c_int32 * 4)]
+
+class FastrpcMemUnmap(ctypes.Structure):
+  _fields_ = [("version", ctypes.c_int32), ("fd", ctypes.c_int32), ("vaddr", ctypes.c_uint64), ("length", ctypes.c_uint64),
+              ("reserved", ctypes.c_int32 * 5)]
+
+FASTRPC_IOCTL_INVOKE = _iowr(3, ctypes.sizeof(FastrpcInvoke))
+FASTRPC_IOCTL_INIT_CREATE = _iowr(5, ctypes.sizeof(FastrpcInitCreate))
+FASTRPC_IOCTL_MMAP = _iowr(6, ctypes.sizeof(FastrpcReqMmap))
+FASTRPC_IOCTL_MUNMAP = _iowr(7, 16)
+FASTRPC_IOCTL_MEM_MAP = _iowr(10, ctypes.sizeof(FastrpcMemMap))
+FASTRPC_IOCTL_MEM_UNMAP = _iowr(11, ctypes.sizeof(FastrpcMemUnmap))
+DMA_HEAP_IOCTL_ALLOC = 0xc0184800
+
+FASTRPC_MODE_UNSIGNED_MODULE = 1 << 3
+FASTRPC_MAP_FD = 2
+LOADER, LISTENER, PROCESS = 0, 3, 4
+LOADER_OPEN, LOADER_CLOSE, LISTENER_INIT, LISTENER_NEXT, PROCESS_EXIT = 0, 1, 3, 4, 2
+FILES_HANDLE, MEMORY_HANDLE = 0x101, 0x102
+LISTENER_MSG_SIZE = 1 << 16
+
+@contextlib.contextmanager
+def _block_signals():
+  """Linux FastRPC cannot safely resume an interrupted ioctl without leaking DSP session memory."""
+  prev = signal.pthread_sigmask(signal.SIG_BLOCK, signal.valid_signals())
+  try: yield
+  finally: signal.pthread_sigmask(signal.SIG_SETMASK, prev)
+
+def _find_tool(env_name:str, candidates:tuple[str, ...]) -> str|None:
+  if (override:=getenv(env_name, "")): return override
+  for name in candidates:
+    if shutil.which(name): return name
+  return None
+
+def _find_shell() -> pathlib.Path:
+  candidates = [
+    *([] if not (s:=getenv("DSP_SHELL", "")) else [s]),
+    "/data/openpilot/openpilot/selfdrive/npu/models/fastrpc_shell_unsigned_3",
+    "/usr/lib/vamos/fastrpc_shell_unsigned_3",
+    "/lib/firmware/fastrpc_shell_unsigned_3",
+    "/dsp/cdsp/fastrpc_shell_unsigned_3",
+    "/dsp/cdsp/fastrpc_shell_3",
+  ]
+  for p in candidates:
+    if (path:=pathlib.Path(p)).is_file(): return path
+  raise RuntimeError(f"fastrpc_shell_unsigned_3 not found (set DSP_SHELL); checked {candidates}")
+
+# ***** Compiler & Renderer *****
+
+class DSPCompiler(Compiler):
+  def __init__(self, arch:str="v68", mock:bool=False):
+    self.arch, self.mock = arch or "v68", mock
+    self.cc = _find_tool("DSP_CC", ("clang-18", "clang-20", "clang-22", "clang")) or "clang"
+    self.lld = None if mock else _find_tool("DSP_LD", ("ld.lld-18", "ld.lld-20", "ld.lld-22", "ld.lld"))
+    super().__init__(None if mock else f"compile_dsp_{self.arch}_{'lld' if self.lld else 'pyelf'}")
+
+  def _compile_obj(self, src:str, hvx:bool=True) -> bytes:
+    hvx_flags = f"-mhvx={self.arch} -mhvx-length=128b" if hvx else ""
+    with tempfile.NamedTemporaryFile(suffix=".o", delete=True) as f:
+      system(f"{self.cc} --target=hexagon -mcpu=hexagon{self.arch} {hvx_flags} -O3 -fno-builtin -ffreestanding "
+             f"-fno-stack-protector -fPIC -Wno-unused-function -x c -c - -o {f.name}", input=src.encode())
+      return pathlib.Path(f.name).read_bytes()
+
+  def _link_so(self, obj:bytes) -> bytes:
+    if self.lld is None or getenv("DSP_PYELF"): return link_hexagon_so(obj)
+    with tempfile.NamedTemporaryFile(suffix=".o", delete=True) as fo, \
+         tempfile.NamedTemporaryFile(suffix=".ld", delete=True) as fld, \
+         tempfile.NamedTemporaryFile(suffix=".so", delete=True) as fso:
+      fo.write(obj); fo.flush()
+      fld.write(DSP_LD.encode()); fld.flush()
+      system(f"{self.lld} -shared --hash-style=sysv -T {fld.name} {fo.name} -o {fso.name}")
+      return pathlib.Path(fso.name).read_bytes()
+
+  def compile(self, src:str) -> bytes:
+    if self.mock:
+      with tempfile.NamedTemporaryFile(delete=True) as f:
+        system(f"{self.cc} -static --target=hexagon -mcpu=hexagon{self.arch} -fuse-ld=lld -nostdlib -mhvx={self.arch} -mhvx-length=128b "
+               f"-O2 -Wall -Werror -fno-stack-protector -x c -fPIC -ffreestanding - -o {f.name}", input=src.encode())
+        return pathlib.Path(f.name).read_bytes()
+    return self._link_so(self._compile_obj(src, hvx=True))
+
+  @diskcache
+  def compile_runtime(self, src:str=DSP_RUNTIME_C) -> bytes:
+    # Compiled WITHOUT -mhvx so Clang never emits HVX instructions in control/dispatcher code.
+    return self._link_so(self._compile_obj(src, hvx=False))
+
+  def disassemble(self, lib:bytes): return cpu_objdump(lib, "llvm-objdump")
+
+def _is_dsp_toplevel(u:UOp) -> bool:
+  return u.op is Ops.CALL and u.body.op is Ops.NATIVE and u.body.arg.fmt and isinstance(u.body.arg.code, str) and \
+    u.body.arg.code.startswith("/*DSP_TOPLEVEL*/")
+
+def _is_dsp_multi_hvx(u:UOp) -> bool:
+  return u.op is Ops.CALL and u.body.op is Ops.NATIVE and u.body.arg.fmt and u.body.arg.code == "/*DSP_MULTI_HVX*/"
+
 class DSPRenderer(ClangRenderer):
-  buffer_suffix = " restrict __attribute__((align_value(128)))"
+  # Do NOT set align_value(128) on arbitrary global buffers: Hexagon vmem silently masks addr & ~127 if sub-allocated < 128B.
+  buffer_suffix = " restrict"
   kernel_typedef = "__attribute__((noinline)) void"
+  extra_args = ["DspCtx *dsp_ctx"]
   packed_args = False
   type_map = { **ClangRenderer.type_map, dtypes.uint64: "unsigned long long", dtypes.int64: "long long" }
   code_for_op = {k:v for k,v in ClangRenderer.code_for_op.items() if k != Ops.SQRT}
 
-  def __init__(self, target:Target): self.target, self.compiler = target, DSPCompiler()
+  string_rewrite = PatternMatcher([
+    (UPat(Ops.CALL, src=(UPat(Ops.NATIVE, name="f"),), allow_any_len=True, name="x"), lambda ctx,x,f:
+     "" if f.arg.fmt and isinstance(f.arg.code, str) and (f.arg.code.startswith("/*DSP_TOPLEVEL*/") or f.arg.code == "/*DSP_MULTI_HVX*/") else None),
+  ]) + ClangRenderer.string_rewrite
+
+  def __init__(self, target:Target):
+    self.target = target
+    self.compiler = DSPCompiler(arch=target.arch or "v68")
+
+  def render_vector_prefix(self, dt, count:int) -> str:
+    # Hexagon scalar memd/HVX vmem fault or mask bits on unaligned addresses; element alignment keeps coalesced strided loads safe.
+    vec = self._render_dtype(dt, count, AddrSpace.REG)
+    return f"typedef {self.render_dtype(dt)} {vec} __attribute__((aligned({dt.itemsize}),ext_vector_type({count})));"
 
   def _render_defines(self, uops) -> list[str]:
-    return ['''/* DSP boilerplate */ struct dcvs_v2_req { int type; int _pad; _Bool dcvs_enable; char dcvs_option; _Bool set_latency; int latency;
-      _Bool set_dcvs_params; short _pad2; char target_corner; char min_corner; char max_corner; int _pad3[3];};''','int HAP_power_set(void*, void*);',
-      'typedef union { struct { void *pv; unsigned int len; } buf; struct { int fd; unsigned int offset; } dma; } remote_arg;',
-      'void* HAP_mmap(void *addr, int len, int prot, int flags, int fd, long offset);', 'int HAP_munmap(void *addr, int len);',
-      'unsigned long long HAP_perf_get_time_us(void);'] + super()._render_defines(uops)
+    has_native = any(u.op is Ops.NATIVE or (u.op is Ops.CALL and u.body.op is Ops.NATIVE) for u in uops)
+    defs = [DSP_CTX_HEADER]
+    if has_native: defs += ["#include <hexagon_types.h>", "#include <hvx_hexagon_protos.h>"]
+    defs += super()._render_defines(uops)
+    # Hoist top-level C helper definitions (e.g., 2xHVX worker functions) emitted by custom kernels
+    seen: set[str] = set()
+    for u in uops:
+      if _is_dsp_toplevel(u) and u.body.arg.code not in seen:
+        seen.add(u.body.arg.code)
+        defs.append(u.body.arg.code)
+    return defs
 
-  def _render_entry(self, function_name:str, bufs:list[tuple[str,tuple[UOp,bool]]]) -> str:
-    msrc = ['int entry(unsigned long long handle, unsigned int sc, remote_arg* pra) {',
-            'struct dcvs_v2_req req = {.type=7, .dcvs_enable=0, .set_latency=1, .latency=100, .set_dcvs_params=1, .target_corner = 6 /* TURBO */};',
-            'HAP_power_set((void*)handle, (void*)&req);']
-    msrc += ['if ((sc>>24) != 2) return 0;']
-    msrc += [f'{self._render_dtype(b[1][0].dtype) if b[1][0].addrspace == AddrSpace.ALU else "int"} sz_or_val_{i} = '
-             f'*({self._render_dtype(b[1][0].dtype) if b[1][0].addrspace == AddrSpace.ALU else "int"}*)((char*)pra[0].buf.pv+{i*8});'
-             for i,b in enumerate(bufs)]
-    gbufs = [i for i,b in enumerate(bufs) if b[1][0].addrspace == AddrSpace.GLOBAL]
-    msrc += [f'int off{i} = ((int*)pra[1].buf.pv)[{j}];' for j,i in enumerate(gbufs)]
-    msrc += [f'void *buf_{i} = HAP_mmap(0,sz_or_val_{i},3,0,pra[{j+3}].dma.fd,0)+off{i};' for j,i in enumerate(gbufs)]
-    msrc += ["unsigned long long start = HAP_perf_get_time_us();"]
-    fbufs = [(f'buf_{i}' if b[1][0].addrspace == AddrSpace.GLOBAL else f'sz_or_val_{i}') for i,b in enumerate(bufs)]
-    msrc += [f"{function_name}({', '.join(fbufs)});"]
-    msrc += ["*(unsigned long long *)(pra[2].buf.pv) = HAP_perf_get_time_us() - start;"]
-    msrc += [f'HAP_munmap(buf_{i}, sz_or_val_{i});' for i,b in enumerate(bufs) if b[1][0].addrspace == AddrSpace.GLOBAL]
-    msrc += ["return 0; }"]
-    return '\n'.join(msrc)
+  def render_kernel(self, function_name, kernel, bufs, uops, prefix=None) -> str:
+    multi_hvx = any(_is_dsp_multi_hvx(u) for u in uops)
+    defines = "\n".join(self._render_defines(uops))
+    saved_typedef = self.kernel_typedef
+    if multi_hvx: self.kernel_typedef = '__attribute__((noinline, target("no-hvx"))) void'
+    try: body = self._render_body(function_name, kernel, bufs, uops, prefix)
+    finally: self.kernel_typedef = saved_typedef
+    marker = "/*DSP_MULTI_HVX*/\n" if multi_hvx else ""
+    entry_sym = f"__tg_entry_{hashlib.sha256((marker + defines + body).encode()).hexdigest()[:12]}"
+    entry = self._render_entry_for(function_name, entry_sym, bufs, multi_hvx)
+    return marker + defines + "\n" + body + "\n" + entry
+
+  def _render_entry_for(self, function_name:str, entry_sym:str, bufs:list[tuple[str,tuple[UOp,bool]]], multi_hvx:bool) -> str:
+    attr = ' __attribute__((target("no-hvx")))' if multi_hvx else ""
+    call_args = []
+    for i, (_, (u, mutable)) in enumerate(bufs):
+      if u.addrspace == AddrSpace.GLOBAL:
+        dt = self._render_dtype(u.dtype, addrspace=u.addrspace, mutable=mutable, override_ptr=True)
+        call_args.append(f"({dt})(uintptr_t)args[{i}]")
+      else:
+        dt = self._render_dtype(u.dtype)
+        call_args.append(f"*(const {dt} *)(const void *)&args[{i}]")
+    call_args.append("dsp_ctx")
+    return f"void{attr} {entry_sym}(DspCtx *dsp_ctx, const uint64_t *args) {{\n  {function_name}({', '.join(call_args)});\n}}"
 
   def supported_dtypes(self): return {d for d in super().supported_dtypes() if d not in dtypes.fp8s+(dtypes.bfloat16,)}
 
-def rpc_sc(method=0, ins=0, outs=0, fds=0): return (method << 24) | (ins << 16) | (outs << 8) | fds
-def rpc_prep_args(ins=None, outs=None, in_fds=None):
-  ins, outs, in_fds = ins or list(), outs or list(), in_fds or list()
+# ***** HCQ2 Command Queue & Native Submitter *****
 
-  pra = (qcom_dsp.union_remote_arg * (len(ins) + len(outs) + len(in_fds)))()
-  fds = (ctypes.c_int32 * (len(ins) + len(outs) + len(in_fds)))(*([-1] * (len(ins) + len(outs))), *in_fds)
-  attrs = (ctypes.c_uint32 * (len(ins) + len(outs) + len(in_fds)))(*([0] * (len(ins) + len(outs))), *([1] * (len(in_fds))))
+@uopfunc
+def dsp_submit(req:UOp, ret:UOp, fd:UOp) -> UOp:
+  # Block signals around FASTRPC_IOCTL_INVOKE so Ctrl+C cannot abort the ioctl mid-flight.
+  all_set = UOp.placeholder((16,), dtypes.u64, addrspace=AddrSpace.REG)
+  old_set = UOp.placeholder((16,), dtypes.u64, addrspace=AddrSpace.REG)
+  s0 = UOp.native("sigfillset", dtype=dtypes.i32).call(all_set.index(0))
+  s1 = UOp.native("pthread_sigmask", dtype=dtypes.i32).call(UOp.const(0, dtypes.i32), all_set.after(s0).index(0), old_set.index(0))
+  r0 = UOp.native("ioctl", dtype=dtypes.i32).call(fd, UOp.const(FASTRPC_IOCTL_INVOKE, dtypes.u32), req.after(s1).index(0))
+  s2 = UOp.native("pthread_sigmask", dtype=dtypes.i32).call(UOp.const(2, dtypes.i32), old_set.after(r0).index(0), UOp.const(0, dtypes.u64))
+  return ret.after(s2).index(0).store(r0).sink()
 
-  for i, mv in enumerate(ins + outs): pra[i].buf.pv, pra[i].buf.len = ctypes.c_void_p(mv_address(mv) if mv.nbytes > 0 else 0), mv.nbytes
-  return pra, fds, attrs, (ins, outs)
+class DSPComputeQueue(HWQueue):
+  def memory_barrier(self): self.q(CMD_MEM_BARRIER, 0)
+  def exec_barrier(self): pass  # DSP executes cmdbuf sequentially
+  def signal(self, sig:UOp, val:UOp): self.q(CMD_SIGNAL, 0, sig.getaddr(self.devs), val.cast(dtypes.u64))
+  def timestamp(self, sig:UOp): self.q(CMD_TIMESTAMP, 0, sig.getaddr(self.devs) + UOp.const(8, dtypes.u64))
+  def wait(self, sig:UOp, val:UOp): self.q(CMD_WAIT, 0, sig.getaddr(self.devs), val.cast(dtypes.u64))
 
-class DSPProgram(Program['DSPDevice']):
-  def __init__(self, dev:DSPDevice, obj:TinyELF, links=None): self.dev, self.lib, self.signature = dev, obj.lib, obj.signature
+  def exec(self, call:UOp, prg:UOp):
+    kargs = get_call_kernel_args(call, prg, self.devs)
+    rows = [(i * 8, a) for i, a in enumerate(kargs)]
+    args_lin = UOp(Ops.LINEAR, src=tuple(pack_args(rows, max(8, len(kargs) * 8))), arg="kernargs")
+    src_str = prg.src[2].arg if len(prg.src) > 2 and isinstance(prg.src[2].arg, str) else ""
+    flags = FLAG_MULTI_HVX if src_str.startswith("/*DSP_MULTI_HVX*/") else FLAG_NEED_HVX
+    p = make_program(prg, 8, self.devs[0])
+    self.q(CMD_EXEC, flags, p.after(p.store(prg)).getaddr(self.devs), args_lin.getaddr(self.devs))
 
-  def __call__(self, *args, global_size:tuple[int,int,int]=(1,1,1), local_size:tuple[int,int,int]=(1,1,1), wait=False, **kw):
-    bufs = [b for b,(_,a,_,_) in zip(args, self.signature) if a is not AddrSpace.ALU]
-    if len(bufs) >= 16: raise RuntimeError(f"Too many buffers to execute: {len(bufs)}")
+  def submit(self, cmdbuf:UOp) -> UOp:
+    ib, ib_off = unwrap_view(cmdbuf)
+    host_dev = HCQ_RUNTIME_DEV.device
+    fd = UOp.variable(to_name(self.devs[0], "fd"), 0, 2**31 - 1, dtypes.i32)
+    rt = UOp.variable(to_name(self.devs[0], "rt_handle"), 0, 2**32 - 1, dtypes.u32)
+    payload = patch(UOp.alloc((16,), dtypes.u8, device=host_dev, name="dsp_batch_in"),
+                    [(0, ib.getaddr(self.devs) + ib_off), (8, UOp.const(cmdbuf.max_numel(), dtypes.u64))], bytes(16))
+    arg = patch(UOp.alloc((24,), dtypes.u8, device=host_dev, name="dsp_invoke_arg"),
+                [(0, payload.getaddr(host_dev)), (8, UOp.const(16, dtypes.u64)), (16, UOp.const(-1, dtypes.i32))], bytes(24))
+    req = patch(UOp.alloc((16,), dtypes.u8, device=host_dev, name="dsp_invoke_req"),
+                [(0, rt), (4, UOp.const((RT_RUN_BATCH << 24) | (1 << 16), dtypes.u32)), (8, arg.getaddr(host_dev))], bytes(16))
+    return dsp_submit(req.after(cmdbuf, payload, arg), UOp.alloc((1,), dtypes.i32, device=host_dev, name="submit_ret"), fd)
 
-    pra, fds, attrs, _ = rpc_prep_args(ins=[var_vals_mv:=memoryview(bytearray(len(args)*8)), off_mv:=memoryview(bytearray(len(bufs)*4))],
-                                       outs=[timer:=memoryview(bytearray(8)).cast('Q')], in_fds=[b.share_info.fd for b in bufs])
-    for i,(b,(_,a,dt,_)) in enumerate(zip(args, self.signature)):
-      struct.pack_into(unwrap(dt.fmt) if a is AddrSpace.ALU else 'i', var_vals_mv, i*8, b if a is AddrSpace.ALU else b.size)
-    off_mv.cast('I')[:] = array.array('I', tuple(b.offset for b in bufs))
-    self.dev.exec_lib(self.lib, rpc_sc(method=2, ins=2, outs=1, fds=len(bufs)), pra, fds, attrs)
-    return timer[0] / 1e6
+if not getenv("MOCKDSP"):
+  Compiled.pm_encode += PatternMatcher([
+    (UPat.sink(arg=KernelInfo("dsp_compute_submit")).call(UPat()).after(allow_any_len=True, name="s"), lambda s: DSPComputeQueue(s).encode()),
+  ])
 
-class DSPBuffer:
-  def __init__(self, va_addr:int, size:int, share_info, offset:int=0):
-    self.va_addr, self.size, self.share_info, self.offset = va_addr, size, share_info, offset
+# ***** Allocator & Mainline FastRPC Session *****
+
+@dataclass
+class DSPAllocMeta:
+  fd: int
+  cpu_map: mmap.mmap
+  cpu_addr: int
+  alloc_size: int
+  dsp_va: int
+
+def _alloc_dma_heap(size:int) -> tuple[int, mmap.mmap, int, int]:
+  alloc_size = round_up(max(size, 1), mmap.PAGESIZE)
+  with open("/dev/dma_heap/system", "r+b", buffering=0) as heap:
+    req = bytearray(struct.pack("=QIIQ", alloc_size, 0, os.O_RDWR | os.O_CLOEXEC, 0))
+    fcntl.ioctl(heap, DMA_HEAP_IOCTL_ALLOC, req, True)
+  fd = struct.unpack("=QIIQ", req)[1]
+  try:
+    m = mmap.mmap(fd, alloc_size)
+    addr = ctypes.addressof(ctypes.c_char.from_buffer(m))
+  except BaseException:
+    os.close(fd)
+    raise
+  return fd, m, addr, alloc_size
 
 class DSPAllocator(Allocator['DSPDevice']):
   def _alloc(self, size:int, options:BufferSpec) -> BufferStorage:
-    if getenv("MOCKDSP"): fd, share_info, flags = -1, None, mmap.MAP_SHARED|mmap.MAP_ANONYMOUS
-    else:
-      b = qcom_dsp.ION_IOC_ALLOC(self.dev.ion_fd, len=size, align=0x200, heap_id_mask=1<<qcom_dsp.ION_SYSTEM_HEAP_ID, flags=qcom_dsp.ION_FLAG_CACHED)
-      fd, flags = (share_info:=qcom_dsp.ION_IOC_SHARE(self.dev.ion_fd, handle=b.handle)).fd, mmap.MAP_SHARED
-    opaque = DSPBuffer(libc.mmap(0, size, mmap.PROT_READ|mmap.PROT_WRITE, flags, fd, 0), size, share_info, offset=0)
-    return BufferStorage(opaque, opaque.share_info, MMIOInterface(opaque.va_addr, size))
+    if getenv("MOCKDSP"):
+      from tinygrad.runtime.autogen import libc
+      va = libc.mmap(0, max(size, 1), mmap.PROT_READ|mmap.PROT_WRITE, mmap.MAP_SHARED|mmap.MAP_ANONYMOUS, -1, 0)
+      return BufferStorage(DSPBuffer(va, size), None, MMIOInterface(va, size))
+    fd, cpu_map, cpu_addr, alloc_size = _alloc_dma_heap(size)
+    mm = FastrpcMemMap(version=0, fd=fd, offset=0, flags=FASTRPC_MAP_FD, vaddrin=0, length=alloc_size, vaddrout=0, attrs=0)
+    try:
+      with _block_signals():
+        fcntl.ioctl(self.dev.rpc_fd, FASTRPC_IOCTL_MEM_MAP, mm, True)
+    except BaseException:
+      cpu_map.close()
+      os.close(fd)
+      raise
+    meta = DSPAllocMeta(fd, cpu_map, cpu_addr, alloc_size, mm.vaddrout)
+    return BufferStorage(mm.vaddrout, meta, MMIOInterface(cpu_addr, size, fmt="B"))
 
   @suppress_finalizing
   def _free(self, storage:BufferStorage, options:BufferSpec):
-    libc.munmap(storage.buf.va_addr, storage.buf.size)
-    if storage.buf.share_info is not None:
-      os.close(storage.buf.share_info.fd)
-      qcom_dsp.ION_IOC_FREE(self.dev.ion_fd, handle=storage.buf.share_info.handle)
+    if getenv("MOCKDSP"):
+      from tinygrad.runtime.autogen import libc
+      libc.munmap(storage.buf.va_addr, storage.buf.size)
+      return
+    meta: DSPAllocMeta = storage.meta
+    if self.dev.rpc_fd >= 0:
+      self.dev.synchronize()
+      with contextlib.suppress(OSError), _block_signals():
+        fcntl.ioctl(self.dev.rpc_fd, FASTRPC_IOCTL_MEM_UNMAP,
+                    FastrpcMemUnmap(version=0, fd=meta.fd, vaddr=meta.dsp_va, length=meta.alloc_size), True)
+    with contextlib.suppress(BufferError, ValueError): meta.cpu_map.close()
+    if meta.fd >= 0:
+      with contextlib.suppress(OSError): os.close(meta.fd)
 
-  def _as_buffer(self, src:DSPBuffer) -> memoryview: return to_mv(src.va_addr, src.size)
-  def _copyin(self, dest:DSPBuffer, src:memoryview): ctypes.memmove(dest.va_addr, mv_address(src), src.nbytes)
-  def _copyout(self, dest:memoryview, src:DSPBuffer): ctypes.memmove(mv_address(dest), src.va_addr, dest.nbytes)
-  def _offset(self, buf, size:int, offset:int): return DSPBuffer(buf.va_addr+offset, size, buf.share_info, buf.offset+offset)
+  def _offset(self, buf, size:int, offset:int):
+    if getenv("MOCKDSP"): return DSPBuffer(buf.va_addr + offset, size)
+    return buf + offset
 
-class DSPCompiler(Compiler):
-  def __init__(self, mock:bool=False):
-    self.mock, compiler_args = mock, "--target=hexagon -mcpu=hexagonv65 -fuse-ld=lld -nostdlib -mhvx=v65 -mhvx-length=128b"
-    if mock: self.args = f"-static {compiler_args}"
-    else:
-      # Generate link script to pass into clang. Aligning all used sections to 4k fixes invoke problem.
-      sections = ['text', 'rela.plt', 'rela.dyn', 'plt', 'data', 'bss', 'hash', 'dynamic',
-                  'got', 'got.plt', 'dynsym', 'dynstr', 'symtab', 'shstrtab', 'strtab']
-      sections_link = '\n'.join([f'.{n} : ALIGN(4096) {{ *(.{n}) }}' for n in sections])
-      with tempfile.NamedTemporaryFile(delete=False) as self.link_ld:
-        self.link_ld.write(f"SECTIONS {{ . = 0x0; {sections_link}\n /DISCARD/ : {{ *(.note .note.* .gnu.hash .comment) }} }}".encode())
-        self.link_ld.flush()
-
-      self.args = f"-shared {compiler_args} -T{self.link_ld.name}"
-
-    super().__init__(None if mock else "compile_dsp")
-
-  def __del__(self):
-    if not self.mock: os.unlink(self.link_ld.name)
-
-  def compile(self, src:str) -> bytes:
-    # TODO: remove file write. sadly clang doesn't like the use of /dev/stdout here
-    with tempfile.NamedTemporaryFile(delete=True) as f:
-      system(f"{getenv('CC','clang')} {self.args} -O2 -Wall -Werror -fno-stack-protector -x c -fPIC " +
-             f"-ffreestanding -nostdlib - -o {f.name}", input=src.encode())
-      return pathlib.Path(f.name).read_bytes()
-
-  def disassemble(self, lib:bytes): return cpu_objdump(lib, "llvm-objdump")
-
-
-class MockDSPRenderer(DSPRenderer):
-  def __init__(self, target:Target): self.target, self.compiler = target, DSPCompiler(mock=True)
-  def _render_defines(self, uops) -> list[str]: return ClangRenderer._render_defines(self, uops)
-  def _render_entry(self, function_name:str, bufs:list[tuple[str,tuple[UOp,bool]]]) -> str:
-    # https://gpages.juszkiewicz.com.pl/syscalls-table/syscalls.html
-    # control register 21 is HEX_REG_QEMU_INSN_CNT, 0x6a15c000 loads it
-    msrc = [mockdsp_boilerplate, 'void _start(void) {']
-    for i,b in enumerate(bufs):
-      if b[1][0].addrspace == AddrSpace.GLOBAL:
-        sz = b[1][0].max_numel()*b[1][0].dtype.itemsize
-        # for loop for big reads
-        msrc.append(f"void *buf{i} = mmap2(0, {sz}, 3, 0x21, -1, 0); for(int rd = 0; rd < {sz}; rd += read(0, buf{i}+rd, {sz}-rd));")
-      else:
-        msrc.append(f"{self._render_dtype(b[1][0].dtype)} val{i}; read(0, &val{i}, {b[1][0].dtype.itemsize});")
-    msrc.append("unsigned int st = inscount();")
-    params = [(f'(void*)buf{i}' if b[1][0].addrspace == AddrSpace.GLOBAL else f'val{i}') for i,b in enumerate(bufs)]
-    msrc.append(f"{function_name}({', '.join(params)});")
-    msrc.append("unsigned int et = inscount() - st; write(1, &et, sizeof(et));")
-    for i,b in enumerate(bufs):
-      if b[1][0].addrspace == AddrSpace.GLOBAL: msrc.append(f"write(1, buf{i}, {b[1][0].max_numel()*b[1][0].dtype.itemsize});")
-    msrc.append('exit(0); }')
-    return '\n'.join(msrc)
+def _extract_entry_symbol(elf:bytes) -> str:
+  # Find the exported __tg_entry_* symbol from the Hexagon ELF32 .so dynamic string table.
+  idx = elf.find(b"__tg_entry_")
+  if idx < 0: raise RuntimeError("DSP ELF missing __tg_entry_* symbol")
+  end = elf.index(0, idx)
+  return elf[idx:end].decode()
 
 class DSPDevice(Compiled):
-  renderers = [MockDSPRenderer] if getenv("MOCKDSP") else [DSPRenderer]
+  renderers = [DSPRenderer]
+  timestamp_divider = 1.0  # HAP_perf_get_time_us() returns microseconds
+
   def __init__(self, device:str=""):
-    if getenv("MOCKDSP"): super().__init__(device, DSPAllocator(self), MockDSPProgram)
-    else:
-      self.ion_fd = os.open('/dev/ion', os.O_RDONLY)
-      super().__init__(device, DSPAllocator(self), DSPProgram)
-      fastrpc_shell = memoryview(bytearray(pathlib.Path('/dsp/cdsp/fastrpc_shell_3').read_bytes()))
-      self.shell_buf = self.allocator.alloc(round_up(fastrpc_shell.nbytes, 0x1000), BufferSpec(nolru=True)).buf
-      ctypes.memmove(self.shell_buf.va_addr, mv_address(fastrpc_shell), fastrpc_shell.nbytes)
+    if getenv("MOCKDSP"):
+      self.renderers = [MockDSPRenderer]
+      super().__init__(device, DSPAllocator(self), MockDSPProgram)
+      return
 
-      self.init_dsp()
-      RPCListener(self).start()
+    self.rpc_fd: int = -1
+    self._shell_fd: int = -1
+    self._shell_map: mmap.mmap | None = None
+    self._files: dict[int, tuple[bytes, int]] = {}
+    self._images: dict[str, bytes] = {}
+    self._listener: threading.Thread | None = None
+    self._loaded_kernels: dict[bytes, tuple[int, int]] = {}  # lib_bytes -> (dl_handle, fn_ptr)
+    self._lock = threading.Lock()
+    self.rt_handle: int = 0
+    self.vtcm_va: int = 0
+    self.vtcm_size: int = 0
 
-  def open_lib(self, lib):
-    self.binded_lib, self.binded_lib_off = lib, 0
-    fp = "file:///tinylib?entry&_modver=1.0&_dom=cdsp\0"
-    pra, _, _, _ = rpc_prep_args(ins=[memoryview(array.array('I', [len(fp), 0xff])), memoryview(bytearray(fp.encode()))],
-                                 outs=[o1:=memoryview(bytearray(0x8)), o2:=memoryview(bytearray(0xff))])
-    qcom_dsp.FASTRPC_IOCTL_INVOKE(self.rpc_fd, handle=0, sc=rpc_sc(method=0, ins=2, outs=2), pra=pra)
-    if o1.cast('i')[1] < 0: raise RuntimeError(f"Cannot open lib: {o2.tobytes().decode()}")
-    return o1.cast('I')[0]
+    self._open_session()
+    super().__init__(device, DSPAllocator(self), None, arch="v68", props={"copy": 0})
+    self.var_vals = {to_name(self.device, "fd"): self.rpc_fd, to_name(self.device, "rt_handle"): self.rt_handle}
+    Compiled.pm_link += PatternMatcher([(UPat(Ops.ALLOC, name="p").store(UPat(Ops.PROGRAM, name="prg")), lambda p, prg, d=self:
+      p.store(UOp(Ops.BINARY, arg=struct.pack("<Q", d.load_kernel(prg.src[3].arg)))) if p.device == d.device else None)])
 
-  def close_lib(self, handle):
-    pra, _, _, _ = rpc_prep_args(ins=[memoryview(array.array('I', [handle, 0xff]))], outs=[memoryview(bytearray(0x8)), memoryview(bytearray(0xff))])
-    qcom_dsp.FASTRPC_IOCTL_INVOKE(self.rpc_fd, handle=0, sc=rpc_sc(method=1, ins=1, outs=2), pra=pra)
+  def _open_session(self):
+    shell = _find_shell().read_bytes()
+    self.rpc_fd = os.open("/dev/fastrpc-cdsp", os.O_RDWR | os.O_CLOEXEC)
+    try:
+      self._shell_fd, self._shell_map, shell_addr, _ = _alloc_dma_heap(len(shell))
+      self._shell_map[:len(shell)] = shell
+      with _block_signals():
+        req = FastrpcInitCreate(filelen=len(shell), filefd=self._shell_fd, attrs=FASTRPC_MODE_UNSIGNED_MODULE, siglen=0, file=shell_addr)
+        fcntl.ioctl(self.rpc_fd, FASTRPC_IOCTL_INIT_CREATE, req, True)
+        self._rpc_invoke(LISTENER, LISTENER_INIT)
+      self._listener = threading.Thread(target=self._listen, daemon=True)
+      self._listener.start()
 
-  def exec_lib(self, lib, sc, args, fds, attrs):
-    def _exec_lib():
-      handle = self.open_lib(lib)
-      qcom_dsp.FASTRPC_IOCTL_INVOKE_ATTRS(self.rpc_fd, fds=fds, attrs=attrs, inv=qcom_dsp.struct_fastrpc_ioctl_invoke(handle=handle, sc=sc, pra=args))
-      self.close_lib(handle)
-    try: _exec_lib()
-    except (OSError, PermissionError):
-      # DSP might ask for a connection reset or just fail with operation not permitted, try to reset connection.
-      self.init_dsp()
-      try: _exec_lib()
-      except (OSError, PermissionError) as e: raise RuntimeError(e)
+      # Compile (or fetch from diskcache) and load resident dsp_runtime.so
+      rt_so = DSPCompiler(arch="v68").compile_runtime()
+      self._images["tg_dsp_runtime.so"] = rt_so
+      uri = b"file:///tg_dsp_runtime.so?tg_dsp_invoke&_modver=1.0&_dom=cdsp\0"
+      res, err = bytearray(8), bytearray(255)
+      self._rpc_invoke(LOADER, LOADER_OPEN, [bytearray(struct.pack("II", len(uri), len(err))), bytearray(uri)], [res, err])
+      rt_h, status = struct.unpack("Ii", res)
+      if status != 0: raise RuntimeError(f"DSP cannot load runtime: {status:#x} {err.split(bytes(1))[0].decode(errors='replace')}")
+      self.rt_handle = rt_h
 
-  def init_dsp(self):
-    if hasattr(self, 'rpc_fd'):
-      with contextlib.suppress(OSError):
-        qcom_dsp.FASTRPC_IOCTL_INVOKE(self.rpc_fd, handle=4, sc=rpc_sc(method=2, ins=0, outs=0)) # pylint: disable=access-member-before-definition
-      os.close(self.rpc_fd) # pylint: disable=access-member-before-definition
+      # Power up HVX, HMX, DCVS v3 TURBO_PLUS, and acquire 2 MiB VTCM
+      out_init = bytearray(24)
+      self._rpc_invoke(self.rt_handle, RT_INIT_ENGINE, [bytearray(struct.pack("<I", 2 << 20))], [out_init])
+      self.vtcm_va, self.vtcm_size, rc = struct.unpack("<QQq", out_init)
+      if rc != 0: raise RuntimeError(f"DSP INIT_ENGINE failed: rc={rc}")
+    except BaseException:
+      self._close_session()
+      raise
 
-    self.rpc_fd: int = os.open('/dev/adsprpc-smd', os.O_RDONLY | os.O_NONBLOCK)
-    qcom_dsp.FASTRPC_IOCTL_GETINFO(self.rpc_fd, 3)
-    qcom_dsp.FASTRPC_IOCTL_CONTROL(self.rpc_fd, req=0x3)
-    qcom_dsp.FASTRPC_IOCTL_INIT(self.rpc_fd, flags=0x1, file=self.shell_buf.va_addr, filelen=self.shell_buf.size, filefd=self.shell_buf.share_info.fd)
-    qcom_dsp.FASTRPC_IOCTL_INVOKE(self.rpc_fd, handle=3, sc=rpc_sc(method=3, ins=0, outs=0))
+  def _rpc_invoke(self, handle:int, method:int, ins=(), outs=()):
+    args = (FastrpcInvokeArg * max(1, len(ins) + len(outs)))()
+    # Keep buffer references alive across ioctl
+    bufs = []
+    for a, v in zip(args, [*ins, *outs]):
+      mv = memoryview(v)
+      bufs.append(mv)
+      a.ptr, a.length, a.fd, a.attr = mv_address(mv) if mv.nbytes else 0, mv.nbytes, -1, 0
+    sc = (method << 24) | (len(ins) << 16) | (len(outs) << 8)
+    req = FastrpcInvoke(handle=handle, sc=sc, args=ctypes.addressof(args))
+    with _block_signals():
+      st = fcntl.ioctl(self.rpc_fd, FASTRPC_IOCTL_INVOKE, req, True)
+    if st: raise OSError(f"DSP method {handle:#x}.{method} returned {st:#x}")
 
-class RPCListener(threading.Thread):
-  def __init__(self, device:DSPDevice):
-    super().__init__()
-    self.device, self.daemon = device, True
+  def _serve(self, handle:int, method:int, ins:list[bytes]) -> list[bytes]:
+    if (handle, method) == (0, 0):
+      return [struct.pack("Ii", {b"apps_std": FILES_HANDLE, b"apps_mem": MEMORY_HANDLE}[ins[1].split(b"\0")[0]], 0), b""]
+    if (handle, method) == (0, 1): return [bytes(4), b""]
+    if (handle, method) == (FILES_HANDLE, 19):
+      fname = ins[3].split(b"\0")[0].decode()
+      f = max(self._files, default=100) + 1
+      self._files[f] = (self._images[fname], 0)
+      return [struct.pack("I", f)]
+    if (handle, method) == (FILES_HANDLE, 3):
+      del self._files[struct.unpack_from("I", ins[0])[0]]
+      return []
+    if (handle, method) == (FILES_HANDLE, 4):
+      f, sz = struct.unpack_from("II", ins[0])
+      img, at = self._files[f]
+      d = img[at:at + sz]
+      self._files[f] = (img, at + len(d))
+      return [struct.pack("II", len(d), len(d) < sz), d]
+    if (handle, method) == (FILES_HANDLE, 9):
+      f, off, orig = struct.unpack_from("IiI", ins[0])
+      img, at = self._files[f]
+      self._files[f] = (img, off + (0, at, len(img))[orig])
+      return []
+    if (handle, method) == (FILES_HANDLE, 10):
+      return [struct.pack("Q", len(self._files[struct.unpack_from("I", ins[0])[0]][0]))]
+    if (handle, method) == (MEMORY_HANDLE, 2):
+      _, _, flags, _, _, sz = struct.unpack_from("iIIIQq", ins[0])
+      req = FastrpcReqMmap(fd=-1, flags=flags, vaddrin=0, size=sz, vaddrout=0)
+      fcntl.ioctl(self.rpc_fd, FASTRPC_IOCTL_MMAP, req, True)
+      return [struct.pack("QQ", 0, req.vaddrout)]
+    if (handle, method) == (MEMORY_HANDLE, 3):
+      fcntl.ioctl(self.rpc_fd, FASTRPC_IOCTL_MUNMAP, bytearray(ins[0][:16]), True)
+      return []
+    raise NotImplementedError(f"unhandled DSP listener call {handle:#x}.{method}")
 
-  def run(self):
-    # Setup initial request arguments.
-    context, status, TINYFD = 0, 0xffffffff, 0xffff
-    req_args, _, _, _ = rpc_prep_args(ins=[msg_send:=memoryview(bytearray(0x10)).cast('I'), out_buf:=memoryview(bytearray(0x10000)).cast('I')],
-                                      outs=[msg_recv:=memoryview(bytearray(0x10)).cast('I'), in_buf:=memoryview(bytearray(0x10000)).cast('I')])
-    req_args[1].buf.len = 0
-
+  def _listen(self):
+    ctx, st, reply = 0, 0xffffffff, b""
+    hdr, msg = bytearray(16), bytearray(LISTENER_MSG_SIZE)
     while True:
-      # Update message request and send it.
-      msg_send[:] = array.array('I', [context, status, req_args[1].buf.len, in_buf.nbytes])
+      req = bytearray(struct.pack("4I", ctx, st, len(reply), len(msg)))
+      try: self._rpc_invoke(LISTENER, LISTENER_NEXT, [req, bytearray(reply)], [hdr, msg])
+      except OSError: return
+      ctx, h, sc, _ = struct.unpack("4I", hdr)
+      ins, sizes, at = [], [], 0
+      for _ in range((sc >> 16) & 255):
+        sz, = struct.unpack_from("I", msg, at)
+        start = (at + 4 + 7) & ~7
+        ins.append(bytes(msg[start:start + sz]))
+        at = start + sz
+      for _ in range((sc >> 8) & 255):
+        sizes.append(struct.unpack_from("I", msg, at)[0])
+        at += 4
+      try: outs, st = self._serve(h, (sc >> 24) & 31, ins), 0
+      except (OSError, KeyError, NotImplementedError): outs, st = [], 1
+      packed = bytearray()
+      for sz, val in zip(sizes, outs):
+        packed += struct.pack("I", sz)
+        packed += bytes(-len(packed) % 8) + val[:sz].ljust(sz, b"\0")
+      reply = bytes(packed)
 
-      try: qcom_dsp.FASTRPC_IOCTL_INVOKE(self.device.rpc_fd, handle=0x3, sc=0x04020200, pra=req_args)
-      except OSError: continue # retry
+  def load_kernel(self, lib:bytes) -> int:
+    with self._lock:
+      if (cached:=self._loaded_kernels.get(lib)) is not None: return cached[1]
+      entry_sym = _extract_entry_symbol(lib)
+      kname = f"tg_{hashlib.sha256(lib).hexdigest()[:16]}.so"
+      self._images[kname] = lib
+      out_dl, err_dl = bytearray(16), bytearray(255)
+      self._rpc_invoke(self.rt_handle, RT_LOAD_KERNEL, [bytearray(kname.encode() + b"\0"), bytearray(entry_sym.encode() + b"\0")], [out_dl, err_dl])
+      dh, fn_ptr = struct.unpack("<QQ", out_dl)
+      if fn_ptr == 0:
+        raise RuntimeError(f"DSP dlopen/dlsym failed for {kname}:{entry_sym}: {err_dl.split(b'\0')[0].decode(errors='replace')}")
+      self._loaded_kernels[lib] = (dh, fn_ptr)
+      return fn_ptr
 
-      context, inbufs, outbufs = msg_recv[0], ((sc:=msg_recv[2]) >> 16) & 0xff, (msg_recv[2] >> 8) & 0xff
+  def flush_range(self, dsp_va:int, size:int, op:int=2):
+    """Explicitly clean/invalidate DSP data cache range (op: 0=FLUSH, 1=INV, 2=FLUSH_INV)."""
+    out = bytearray(8)
+    self._rpc_invoke(self.rt_handle, RT_FLUSH_RANGE, [bytearray(struct.pack("<QQQ", dsp_va, size, op))], [out])
 
-      in_ptr, out_ptr, objs = mv_address(in_buf), mv_address(out_buf), []
-      for i in range(inbufs + outbufs):
-        obj_ptr = round_up(in_ptr + 4, 8) if i < inbufs else round_up(out_ptr + 4, 8)
-        objs.append(to_mv(obj_ptr, obj_size:=to_mv(in_ptr, 4).cast('I')[0]))
-        if i < inbufs: in_ptr = obj_ptr + obj_size
-        else:
-          to_mv(out_ptr, 4).cast('I')[0] = obj_size
-          out_ptr = obj_ptr + obj_size
-          in_ptr += 4
+  def _wait_signal(self, sig:MMIOInterface|memoryview, value:int, timeout:int|None=None):
+    # RUN_BATCH is synchronous and flushes DSP dcache before returning, so timeline must already be updated.
+    if sig[0] < value: raise RuntimeError(f"DSP batch did not complete (timeline={sig[0]} < expected={value})")
 
-      in_args, out_args = objs[:inbufs], objs[inbufs:]
-      req_args[1].buf.len = out_ptr - mv_address(out_buf)
+  def _close_session(self):
+    if self.rpc_fd >= 0:
+      if self.rt_handle:
+        with contextlib.suppress(OSError): self._rpc_invoke(self.rt_handle, RT_CLOSE)
+        with contextlib.suppress(OSError):
+          self._rpc_invoke(LOADER, LOADER_CLOSE, [bytearray(struct.pack("II", self.rt_handle, 255))], [bytearray(8), bytearray(255)])
+        self.rt_handle = 0
+      with contextlib.suppress(OSError): self._rpc_invoke(PROCESS, PROCESS_EXIT)
+      if self._listener is not None: self._listener.join(2)
+      time.sleep(0.1)
+      os.close(self.rpc_fd)
+      self.rpc_fd = -1
+    if self._shell_map is not None:
+      with contextlib.suppress(BufferError, ValueError): self._shell_map.close()
+      self._shell_map = None
+    if self._shell_fd >= 0:
+      with contextlib.suppress(OSError): os.close(self._shell_fd)
+      self._shell_fd = -1
 
-      status = 0 # reset status, will set if error
-      if sc == 0x20200: pass # greating
-      elif sc == 0x13050100: # open
-        try: out_args[0].cast('I')[0] = TINYFD if (name:=in_args[3].tobytes()[:-1].decode()) == "tinylib" else os.open(name, os.O_RDONLY)
-        except OSError: status = 1
-      elif sc == 0x3010000:
-        if (fd:=in_args[0].cast('I')[0]) != TINYFD: os.close(fd)
-      elif sc == 0x9010000: # seek
-        if (fd:=in_args[0].cast('I')[0]) == TINYFD:
-          assert in_args[0].cast('I')[2] == qcom_dsp.APPS_STD_SEEK_SET, "Supported only SEEK_SET"
-          res, self.device.binded_lib_off = 0, in_args[0].cast('I')[1]
-        else: res = os.lseek(fd, in_args[0].cast('I')[1], in_args[0].cast('I')[2])
-        status = 0 if res >= 0 else res
-      elif sc == 0x4010200: # read
-        if (fd:=in_args[0].cast('I')[0]) == TINYFD:
-          buf = self.device.binded_lib[self.device.binded_lib_off:self.device.binded_lib_off+in_args[0].cast('I')[1]]
-          self.device.binded_lib_off += len(buf)
-        else: buf = os.read(fd, in_args[0].cast('I')[1])
-        out_args[1][:len(buf)] = buf
-        out_args[0].cast('I')[0:2] = array.array('I', [len(buf), int(len(buf) == 0)])
-      elif sc == 0x1f020100: # stat
-        stat = os.stat(in_args[1].tobytes()[:-1].decode())
-        out_stat = qcom_dsp.struct_apps_std_STAT.from_address(mv_address(out_args[0]))
-        for f in out_stat._real_fields_: out_stat.__setattr__(f[0], int(getattr(stat, f"st_{f[0]}", 0)))
-      elif sc == 0x2010100: # mmap
-        st = qcom_dsp.FASTRPC_IOCTL_MMAP(self.device.rpc_fd, fd=-1, flags=in_args[0].cast('I')[2], vaddrin=0, size=in_args[0].cast('Q')[3])
-        out_args[0].cast('Q')[0:2] = array.array('Q', [0, st.vaddrout])
-      else: raise RuntimeError(f"Unknown op: {sc=:X}")
+  def finalize(self):
+    if getenv("MOCKDSP"): return
+    with contextlib.suppress(Exception): super().finalize()
+    self._close_session()
 
-# ***** mock DSP *****
+# ***** Mock DSP (qemu-hexagon-static) *****
+
+class DSPBuffer:
+  def __init__(self, va_addr:int, size:int): self.va_addr, self.size = va_addr, size
 
 mockdsp_boilerplate = '''/* DSP boilerplate */ static long syscall(long r0, long r1, long r2, long r3, long r4, long r5, long r6) {
 long retval; __asm__ volatile("r0 = %1; r1 = %2; r2 = %3; r3 = %4; r4 = %5; r5 = %6; r6 = %7; trap0(#1); %0 = r0" : "=r" (retval)
@@ -276,20 +508,41 @@ static unsigned int inscount(void) {{ unsigned int ret; __asm__ volatile(".word 
 static void *mmap2(void *addr, unsigned int length, int prot, int flags, int fd, unsigned long offset) {{
 return (void*)syscall((long)addr, length, prot, flags, fd, offset, 222); }}'''
 
+class MockDSPRenderer(DSPRenderer):
+  extra_args = []
+  def __init__(self, target:Target):
+    self.target, self.compiler = target, DSPCompiler(arch=target.arch or "v65", mock=True)
+  def _render_defines(self, uops) -> list[str]: return ClangRenderer._render_defines(self, uops)
+  def render_kernel(self, function_name, kernel, bufs, uops, prefix=None) -> str:
+    return ClangRenderer.render_kernel(self, function_name, kernel, bufs, uops, prefix)
+  def _render_entry(self, function_name:str, bufs:list[tuple[str,tuple[UOp,bool]]]) -> str:
+    msrc = [mockdsp_boilerplate, "void _start(void) {"]
+    for i, b in enumerate(bufs):
+      if b[1][0].addrspace == AddrSpace.GLOBAL:
+        sz = b[1][0].max_numel() * b[1][0].dtype.itemsize
+        msrc.append(f"void *buf{i} = mmap2(0, {sz}, 3, 0x21, -1, 0); for(int rd = 0; rd < {sz}; rd += read(0, buf{i}+rd, {sz}-rd));")
+      else:
+        msrc.append(f"{self._render_dtype(b[1][0].dtype)} val{i}; read(0, &val{i}, {b[1][0].dtype.itemsize});")
+    msrc.append("unsigned int st = inscount();")
+    params = [(f"(void*)buf{i}" if b[1][0].addrspace == AddrSpace.GLOBAL else f"val{i}") for i, b in enumerate(bufs)]
+    msrc.append(f"{function_name}({', '.join(params)});")
+    msrc.append("unsigned int et = inscount() - st; write(1, &et, sizeof(et));")
+    for i, b in enumerate(bufs):
+      if b[1][0].addrspace == AddrSpace.GLOBAL: msrc.append(f"write(1, buf{i}, {b[1][0].max_numel()*b[1][0].dtype.itemsize});")
+    msrc.append("exit(0); }")
+    return "\n".join(msrc)
+
 class MockDSPProgram(Program[DSPDevice]):
   def __init__(self, dev:DSPDevice, obj:TinyELF, links=None): self.lib, self.signature = obj.lib, obj.signature
   def __call__(self, *args, global_size:tuple[int,int,int]=(1,1,1), local_size:tuple[int,int,int]=(1,1,1), wait=False, **kw):
     with tempfile.NamedTemporaryFile(suffix=".out") as dsp_lib:
-      dsp_lib.write(self.lib)
-      dsp_lib.flush()
-      os.chmod(dsp_lib.name, 0o0777)
-      proc = subprocess.run(["qemu-hexagon-static", *(['-strace'] if DEBUG >= 5 else []), dsp_lib.name],
-        input=b''.join(struct.pack(unwrap(dt.fmt), x) if a is AddrSpace.ALU else bytes(to_mv(x.va_addr, x.size))
-                       for x,(_,a,dt,_) in zip(args, self.signature)),
-        stdout=subprocess.PIPE, check=True)
+      dsp_lib.write(self.lib); dsp_lib.flush(); os.chmod(dsp_lib.name, 0o0777)
+      proc = subprocess.run(["qemu-hexagon-static", *(["-strace"] if DEBUG >= 5 else []), dsp_lib.name],
+        input=b"".join(struct.pack(unwrap(dt.fmt), x) if a is AddrSpace.ALU else bytes(to_mv(x.va_addr, x.size))
+                       for x, (_, a, dt, _) in zip(args, self.signature)), stdout=subprocess.PIPE, check=True)
     offset = 4
-    for x in (x for x,(_,a,_,_) in zip(args, self.signature) if a is not AddrSpace.ALU):
-      to_mv(x.va_addr, x.size)[:] = proc.stdout[offset:offset+x.size]
+    for x in (x for x, (_, a, _, _) in zip(args, self.signature) if a is not AddrSpace.ALU):
+      to_mv(x.va_addr, x.size)[:] = proc.stdout[offset:offset + x.size]
       offset += x.size
     assert offset == len(proc.stdout)
-    return struct.unpack("I", proc.stdout[0:4])[0] / 1e9  # pretend it's 1 Ghz, but this is an inscount, not a time
+    return struct.unpack("I", proc.stdout[0:4])[0] / 1e9
