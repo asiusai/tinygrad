@@ -3,7 +3,7 @@
 from __future__ import annotations
 from tinygrad import Tensor, dtypes
 from extra.hexagon.ops import dsp_kernel
-from extra.hexagon.primitives import HVX_FLOAT_C
+from extra.hexagon.primitives import HVX_FLOAT_C, HMX_F32_C
 
 BIG_STATE_BYTES = 17 * 1024 * 1024  # BigState struct + 5 camera frames + 2x129 history + 8-layer KV cache
 
@@ -27,9 +27,7 @@ enum {
 
 #define XOR Q6_V_vxor_VV
 static inline V big_splat(int h) { return Q6_Vh_vsplat_R(h); }
-static inline void big_fetch(const void *p, int bytes) {
-  Q6_l2fetch_AP((void *)p, ((uint64_t)128 << 32) | (128u << 16) | (unsigned)((bytes + 127) / 128));
-}
+#define big_fetch(p, bytes) Q6_l2fetch_AP((void *)(p), ((uint64_t)128 << 32) | (128u << 16) | (unsigned)(((bytes) + 127) / 128))
 static inline V big_low_part(V d) { return Q6_Vh_vasr_VhR(Q6_Vh_vadd_VhVh_sat(d, big_splat(128)), 8); }
 static __attribute__((noinline)) void big_copy(V *restrict d, const V *restrict s, int n) {
   for (int i = 0; i < n; i++) d[i] = s[i];
@@ -38,18 +36,6 @@ static inline int big_nearest(float x, int limit) {
   int i;
   __asm__("%0=convert_sf2w(%1)" : "=r"(i) : "r"(x));
   return i > limit ? limit : i < -limit ? -limit : i;
-}
-static inline V big_nearest_codes(V x, float scale, int limit) {
-  const V i = Q6_Vw_vsub_VwVw(maddf(x, F(scale), F(MAGIC)), F(MAGIC));
-  return Q6_Vw_vmax_VwVw(Q6_Vw_vmin_VwVw(i, Q6_V_vsplat_R(limit)), Q6_V_vsplat_R(-limit));
-}
-static inline V big_pair_sums(V *a) {
-  for (int n = 8; n; n >>= 1)
-    for (int i = 0; i < n; i++) {
-      const VV w = Q6_W_vshuff_VVR(a[i + n], a[i], -8);
-      a[i] = Q6_Vw_vadd_VwVw(Q6_V_lo_W(w), Q6_V_hi_W(w));
-    }
-  return a[0];
 }
 #define BIG_BOTH(w) ({ const VV u_ = Q6_W_vshuff_VVR(Q6_V_hi_W(w), Q6_V_lo_W(w), -4); Q6_Vw_vadd_VwVw(Q6_V_lo_W(u_), Q6_V_hi_W(u_)); })
 #define BIG_TRI(t) ((t) * ((t) + 1) / 2)
@@ -112,7 +98,6 @@ typedef struct {
   volatile int low_busy[BIG_LOWS] __attribute__((aligned(64)));
   const uint8_t *planes[24];
   const V *exp_lines, *gelu_curve, *silu_curve, *empty[2], *steps[3], *inverse_step[2];
-  const float *head_cursor;
   BigEncoder encoder[2][3];
   V *history[2];
   V *known;
@@ -144,10 +129,10 @@ static BigState *g_st;
 static DspCtx *g_ctx;
 
 /* Continuous 66 KiB non-coherent (1<<29) user DMA weight stream */
-__attribute__((target("no-hvx")))
+__attribute__((always_inline, target("no-hvx")))
 static inline void big_spin_pause(DspCtx *ctx, unsigned *spins) {
   __asm__ volatile("{ pause(#8) }");
-  if (!(++(*spins) & 255u)) ctx->pause();
+  if (__builtin_expect(!(++(*spins) & 1023u), 0)) ctx->pause();
 }
 __attribute__((target("no-hvx")))
 static inline void big_transfer(BigState *st, volatile DspDmaDesc *d, const void *src, void *dst, unsigned size) {
@@ -202,18 +187,21 @@ static inline void big_free_chunk(BigState *st) {
 }
 
 /* HMX v68 core ops (fixed-register instruction encodings) */
-static inline __attribute__((always_inline)) void big_hmx_start(const void *bias) {
+__attribute__((always_inline, target("no-hvx")))
+static inline void big_hmx_start(const void *bias) {
   register const void *r3 __asm__("r3") = bias;
   __asm__ volatile(".word 0x9203c3fe\n.word 0xa6e0c011\n" :: "r"(r3) : "memory");
 }
-static inline __attribute__((always_inline)) void big_hmx_add(const void *act, const void *weight, int tiles) {
+__attribute__((always_inline, target("no-hvx")))
+static inline void big_hmx_add(const void *act, const void *weight, int tiles) {
   register const void *r0 __asm__("r0") = act;
   register const void *r1 __asm__("r1") = weight;
   register unsigned r4 __asm__("r4") = (unsigned)tiles * 2048u - 1u;
   register unsigned r5 __asm__("r5") = (unsigned)tiles * 1024u - 1u;
   __asm__ volatile(".word 0x920044e0, 0x9201e5e0\n" :: "r"(r0), "r"(r1), "r"(r4), "r"(r5) : "memory");
 }
-static inline __attribute__((always_inline)) void big_hmx_store(void *out) {
+__attribute__((always_inline, target("no-hvx")))
+static inline void big_hmx_store(void *out) {
   register void *r2 __asm__("r2") = out;
   register unsigned r6 __asm__("r6") = 0;
   __asm__ volatile(".word 0xa6e2e60a\n" :: "r"(r2), "r"(r6) : "memory");
@@ -300,13 +288,6 @@ static inline const void *big_take(const uint8_t **cur, int bytes) {
 # ***** Quantized HVX vector primitives (GeLU, 7x7 depthwise, LayerNorm) *****
 
 BIG_VECTOR_C = BIG_STATE_C + r"""
-static inline VV big_lookup(V index, V table) {
-  VV r = Q6_Wh_vlut16_VbVhR(index, table, 0);
-  r = Q6_Wh_vlut16or_WhVbVhR(r, index, table, 1);
-  r = Q6_Wh_vlut16or_WhVbVhR(r, index, table, 2);
-  return Q6_Wh_vlut16or_WhVbVhR(r, index, table, 3);
-}
-
 static inline __attribute__((always_inline)) void big_gelu_loop(V *restrict x, int stride, int sites, const BigGeluTile *g, const V *lines, const V *restrict more) {
   const V sign = SIGN, c0 = lines[0], c1 = lines[1], limit = big_splat(g->limit), scale = g->scale, zero = g->zero, part = big_splat(511), none = Q6_V_vzero();
   const int shift = g->shift, size = g->size * 0x10001;
@@ -322,7 +303,7 @@ static inline __attribute__((always_inline)) void big_gelu_loop(V *restrict x, i
       B_EACH(B_IN) if (more) { B_EACH(B_ADD_LOW) more += 4; }
       B_EACH(B_SPLIT) B_EACH(B_PLACE)
       const V index = Q6_Vb_vshuffe_VbVb(n1, n0), index2 = Q6_Vb_vshuffe_VbVb(n3, n2);
-      const VV b01 = big_lookup(index, c0), s01 = big_lookup(index, c1), b23 = big_lookup(index2, c0), s23 = big_lookup(index2, c1);
+      const VV b01 = lut64(index, c0), s01 = lut64(index, c1), b23 = lut64(index2, c0), s23 = lut64(index2, c1);
       const V h0 = Q6_Vh_vadd_VhVh(Q6_V_lo_W(b01), Q6_Vh_vmpy_VhVh_s1_rnd_sat(Q6_V_lo_W(s01), u0)),
               h1 = Q6_Vh_vadd_VhVh(Q6_V_hi_W(b01), Q6_Vh_vmpy_VhVh_s1_rnd_sat(Q6_V_hi_W(s01), u1)),
               h2 = Q6_Vh_vadd_VhVh(Q6_V_lo_W(b23), Q6_Vh_vmpy_VhVh_s1_rnd_sat(Q6_V_lo_W(s23), u2)),
@@ -398,9 +379,9 @@ static __attribute__((noinline)) void big_norm_tile(const V *d, V *out, int tile
     sums[i] = BIG_BOTH(s1); squares[i] = BIG_BOTH(s2);
     sums[i + 1] = BIG_BOTH(t1); squares[i + 1] = BIG_BOTH(t2);
   }
-  const V inverse = F(p->inverse), mean = mulf(whole_to_float(big_pair_sums(sums)), inverse),
-          var = addf(subf(mulf(whole_to_float(big_pair_sums(squares)), inverse), mulf(mean, mean)), F(p->eps)), y = roots_vec(var);
-  const V G = big_nearest_codes(y, p->gain, 32767), O = big_nearest_codes(subf(F(p->center), mulf(mean, y)), p->offset, 32767);
+  const V inverse = F(p->inverse), mean = mulf(whole_to_float(pair_sums(sums)), inverse),
+          var = addf(subf(mulf(whole_to_float(pair_sums(squares)), inverse), mulf(mean, mean)), F(p->eps)), y = roots_vec(var);
+  const V G = nearest_codes(y, p->gain, 32767), O = nearest_codes(subf(F(p->center), mulf(mean, y)), p->offset, 32767);
   *(V *)g = Q6_Vh_vpacke_VwVw(G, G); *(V *)o = Q6_Vh_vpacke_VwVw(O, O);
   const int R = p->shift;
   for (int i = 0; i < 16; i += 2) {
@@ -773,7 +754,7 @@ static inline __attribute__((always_inline)) void big_head_gains(const V *a, con
     const VV t = Q6_Ww_vmpyacc_WwVhVh(Q6_Ww_vmpy_VhVh(r, r), s, s);
     sums[i] = BIG_BOTH(t);
   }
-  const V G = big_nearest_codes(roots_vec(addf(mulf(whole_to_float(big_pair_sums(sums)), F(1.0f / 64.0f)), F(p->eps))), p->gain, 32767);
+  const V G = nearest_codes(roots_vec(addf(mulf(whole_to_float(pair_sums(sums)), F(1.0f / 64.0f)), F(p->eps))), p->gain, 32767);
   *(V *)gains = Q6_Vh_vpacke_VwVw(G, G);
 }
 static inline V big_scaled(V a, int g, int R, V b) {
@@ -894,9 +875,9 @@ static __attribute__((noinline)) void big_softmax_frame(V *p, int t, int shift) 
 #undef B_POW
 #undef B_STEP
   for (int i = 0; i < 16; i++) sums[i] = BIG_BOTH(total[i]);
-  const V all = whole_to_float(big_pair_sums(sums)), y = roots_vec(all),
+  const V all = whole_to_float(pair_sums(sums)), y = roots_vec(all),
           power = Q6_Vw_vsub_VwVw(Q6_Vuw_vlsr_VuwR(all, 23), Q6_V_vsplat_R(127));
-  const V k = big_nearest_codes(mulf(mulf(y, y), Q6_Vw_vasl_VwR(Q6_Vw_vadd_VwVw(power, Q6_V_vsplat_R(15 + 127)), 23)), 1.0f, 65535);
+  const V k = nearest_codes(mulf(mulf(y, y), Q6_Vw_vasl_VwR(Q6_Vw_vadd_VwVw(power, Q6_V_vsplat_R(15 + 127)), 23)), 1.0f, 65535);
   *(V *)G = Q6_Vh_vpacke_VwVw(k, k); *(V *)e = power;
   for (int i = 0; i < 16; i++) {
     const int s0 = e[2 * i] - 1, s1 = e[2 * i + 1] - 1;
@@ -1072,89 +1053,18 @@ static void big_token_mlp(DspCtx *ctx, BigState *st, const uint8_t **cur, V *x, 
 }
 """
 
-# ***** Single-precision Policy Head HMX + HVX ops (runs in FLAG_NEED_HVX) *****
+# ***** Single-precision Policy Head HMX matmul (runs in FLAG_NEED_HVX) *****
 
-BIG_HEAD_F32_C = BIG_STATE_C + r"""
-static inline float big_real(int x) { union { int i; float f; } u = {.i = x}; return u.f; }
-static inline float big_total_qf(V q) {
-  for (int r = 64; r >= 4; r >>= 1) q = Q6_Vqf32_vadd_Vqf32Vqf32(q, Q6_V_vror_VR(q, r));
-  return big_real(Q6_R_vextract_VR(SF(q), 0));
-}
-static inline float big_peak_f32(const V *x, int n) {
-  V m = Q6_V_vzero();
-  const V mask = Q6_V_vsplat_R(0x7fffffff);
-  for (int i = 0; i < n; i++) m = Q6_Vw_vmax_VwVw(m, Q6_V_vand_VV(x[i], mask));
-  for (int r = 64; r >= 4; r >>= 1) m = Q6_Vw_vmax_VwVw(m, Q6_V_vror_VR(m, r));
-  return big_real(Q6_R_vextract_VR(m, 0));
-}
-static __attribute__((noinline)) void big_f32_normalize(DspCtx *ctx, const V *x, V *y, int n, const V *p) {
-  V s = Q6_V_vzero();
-  for (int i = 0; i < n; i++) s = Q6_Vqf32_vadd_Vqf32Vsf(s, x[i]);
-  const V mean = F(big_total_qf(s) / (float)(n * 32));
-  s = Q6_V_vzero();
-  for (int i = 0; i < n; i++) {
-    V d = subf(x[i], mean);
-    s = Q6_Vqf32_vadd_Vqf32Vqf32(s, Q6_Vqf32_vmpy_VsfVsf(d, d));
-  }
-  const V scale = F(1.0f / ctx->sqrtf_fn(big_total_qf(s) / (float)(n * 32) + 1e-5f));
-  for (int i = 0; i < n; i++) y[i] = maddf(mulf(subf(x[i], mean), scale), p[i], p[n + i]);
-}
-static inline __attribute__((always_inline)) void big_hmx_sums16(const void *act, const uint8_t *weight, uint8_t *out, const uint8_t *bias, unsigned limit, int plane) {
-  register const void *r0 __asm__("r0") = act; register const void *r1 __asm__("r1") = weight;
-  register void *r2 __asm__("r2") = out; register const void *r3 __asm__("r3") = bias;
-  register unsigned r4 __asm__("r4") = limit; register unsigned r8 __asm__("r8") = limit / 2;
-  register const void *r5 __asm__("r5") = bias + 256; register void *r7 __asm__("r7") = out + 2048;
-  __asm__ volatile(".word 0x9203c3fe\n.word 0x78004006, 0xa6e0c011\n.word 0x920044e0, 0x9201e8e0\n"
-                   ".word 0xa6e2e60e\n.word 0x9205c3fe\n.word 0xa6e7e60b\n"
-                   :: "r"(r0), "r"(r1), "r"(r2), "r"(r3), "r"(r4), "r"(r5), "r"(r7), "r"(r8) : "r6", "memory");
-  register const void *l1 __asm__("r1") = weight + plane;
-  register void *l2 __asm__("r2") = out + 4096;
-  register const void *l3 __asm__("r3") = bias + 512;
-  __asm__ volatile(".word 0x9203c3fe\n.word 0x78004006, 0xa6e0c011\n.word 0x920044e0, 0x9201e8e0\n.word 0xa6e2e60a\n"
-                   :: "r"(r0), "r"(l1), "r"(l2), "r"(l3), "r"(r4), "r"(r8) : "r6", "memory");
-}
-static inline __attribute__((always_inline)) void big_hmx_sums8(const void *act, const uint8_t *weight, uint8_t *out, const uint8_t *bias, unsigned limit) {
-  register const void *r0 __asm__("r0") = act; register const void *r1 __asm__("r1") = weight;
-  register void *r2 __asm__("r2") = out; register const void *r3 __asm__("r3") = bias;
-  register unsigned r4 __asm__("r4") = limit; register unsigned r8 __asm__("r8") = limit / 2;
-  register const void *r5 __asm__("r5") = bias + 256; register void *r7 __asm__("r7") = out + 2048;
-  __asm__ volatile(".word 0x9203c3fe\n.word 0x78004006, 0xa6e0c011\n.word 0x920044e0, 0x9201e8e0\n"
-                   ".word 0xa6e2e60e\n.word 0x9205c3fe\n.word 0xa6e7e60b\n"
-                   :: "r"(r0), "r"(r1), "r"(r2), "r"(r3), "r"(r4), "r"(r5), "r"(r7), "r"(r8) : "r6", "memory");
-}
+BIG_HEAD_F32_C = HMX_F32_C + BIG_STATE_C[len(HVX_FLOAT_C):] + r"""
 static __attribute__((noinline)) void big_f32_matrix(DspCtx *ctx, BigState *st, const float *in, float *out, int inputs, int outputs, int planes) {
   V *const engine = (V *)ctx->vtcm;
   const int kt = inputs / 32, nt = outputs / 32, per_chunk = BIG_SLOT / (kt * 1024 * planes + 1024);
-  const V sign = SIGN, magic = F(MAGIC);
-  float pa = big_peak_f32((const V *)in, kt);
-  float step = (pa > 1e-12f ? pa : 1e-12f) / 32767.0f;
-  const V ia = F(1.0f / step);
-  for (int k = 0; k < kt; k++) {
-    V x = maddf(((const V *)in)[k], ia, magic);
-    engine[k * 16] = Q6_V_vxor_VV(Q6_Vh_vshuffe_VhVh(magic, x), sign);
-  }
+  V step[2];
+  hmx_f32_quant_rows(in, engine, step, 1, inputs);
   uint8_t *const tiles = (uint8_t *)(engine + 640);
-  const V high = Q6_V_vsplat_R(0xffff), half = Q6_V_vsplat_R(32768);
   for (int first = 0; first < nt; first += per_chunk) {
     const int count = nt - first < per_chunk ? nt - first : per_chunk;
-    const uint8_t *w = big_chunk(ctx, st, 0), *words = w + count * kt * 1024 * planes;
-    for (int n = 0; n <= count; n++) {
-      if (n < count) {
-        uint8_t *set = tiles + (n & 1) * 6144;
-        if (planes == 2) big_hmx_sums16(engine, w + n * kt * 2048, set, words + n * 1024, (unsigned)kt * 2048u - 1u, kt * 1024);
-        else big_hmx_sums8(engine, w + n * kt * 1024, set, words + n * 1024, (unsigned)kt * 2048u - 1u);
-      }
-      if (!n) continue;
-      const uint8_t *t = words + (n - 1) * 1024, *set = tiles + ((n - 1) & 1) * 6144;
-      const V scale = ((const V *)t)[6], bias = ((const V *)t)[7];
-      const V C = ((volatile V *)set)[0], N = ((volatile V *)set)[16], L = ((volatile V *)set)[32];
-      V c = Q6_V_vand_VV(C, high), f = Q6_V_vand_VV(N, high), l = Q6_V_vand_VV(L, high);
-      V k = Q6_Vw_vsub_VwVw(Q6_Vw_vsub_VwVw(Q6_Vw_vasl_VwR(c, 9), Q6_V_vsplat_R(1 << 24)), f);
-      V th = Q6_Vw_vadd_VwVw(f, Q6_Vw_vasl_VwR(Q6_Vw_vasr_VwR(Q6_Vw_vadd_VwVw(k, half), 16), 16));
-      V tl = Q6_Vw_vsub_VwVw(Q6_Vw_vasl_VwR(l, 5), Q6_V_vsplat_R((1 << 20) - 16 - 128));
-      V sum = planes == 2 ? maddf(to_float(th), F(256.0f), to_float(tl)) : maddf(to_float(th), F(256.0f), F(128.0f));
-      ((V *)out)[first + n - 1] = maddf(mulf(sum, scale), F(step), bias);
-    }
+    hmx_f32_run_chunk(engine, tiles, big_chunk(ctx, st, 0), step, out, first, count, 1, kt, outputs, planes);
     big_free_chunk(st);
   }
 }
@@ -1494,94 +1404,37 @@ def temporal_transformer(state:Tensor, params:Tensor, side:int, param_off:int) -
 
 # ***** Single-Precision Policy Heads (FLAG_NEED_HVX, 1x mode transition after temporal_transformer) *****
 
-def big_extract_features(state:Tensor, params:Tensor, head_base_off:int) -> tuple[Tensor, Tensor, Tensor, Tensor]:
-  """Expose (mean[512], off_state[512], on_state[512]) float32 Tensors and reset head parameter cursor."""
+def big_extract_features(state:Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+  """Expose (mean[512], off_state[512], on_state[512]) float32 Tensors from BigState for pure-tinygrad policy heads."""
   mean = Tensor.empty(512, dtype=dtypes.float, device=state.device)
   off = Tensor.empty(512, dtype=dtypes.float, device=state.device)
   on = Tensor.empty(512, dtype=dtypes.float, device=state.device)
   fxn = dsp_kernel(
-    f"big_extract_features_{head_base_off}",
+    "big_extract_features",
     toplevel=BIG_STATE_C,
-    body=f"""
+    body="""
     BigState *st = (BigState *)$3;
-    st->head_cursor = (const float *)((const uint8_t *)$4 + {head_base_off});
-    for (int i = 0; i < 16; i++) {{
+    for (int i = 0; i < 16; i++) {
       ((V *)$0)[i] = ((const V *)st->mean)[i];
       ((V *)$1)[i] = ((const V *)st->state_vec[0])[i];
       ((V *)$2)[i] = ((const V *)st->state_vec[1])[i];
-    }}
+    }
 """,
   )
-  res = Tensor.custom_kernel(mean, off, on, state, params, fxn=fxn)
+  res = Tensor.custom_kernel(mean, off, on, state, fxn=fxn)
   return res[0], res[1], res[2], res[3]
 
-def big_head_mlp(x:Tensor, state:Tensor) -> tuple[Tensor, Tensor]:
-  """Policy head residual MLP: y = x + proj_8b(gelu(fc_8b(layernorm(x))) * scale). One shared .so for all 8 MLPs."""
-  y = Tensor.empty(512, dtype=dtypes.float, device=x.device)
-  fxn = dsp_kernel(
-    "big_head_mlp",
-    toplevel=BIG_HEAD_F32_C,
-    body="""
-    BigState *st = (BigState *)$2;
-    const V *norm_p = (const V *)st->head_cursor; st->head_cursor += 1024;
-    const V *scale_p = (const V *)st->head_cursor; st->head_cursor += 1024;
-    static float small[512] __attribute__((aligned(128)));
-    static float wide[1024] __attribute__((aligned(128)));
-    big_f32_normalize(dsp_ctx, (const V *)$1, (V *)small, 16, norm_p);
-    big_f32_matrix(dsp_ctx, st, small, wide, 512, 1024, 1);
-    hvx_rectify_buf((const V *)wide, (V *)wide, 32, st->gelu_curve);
-    for (int i = 0; i < 32; i++) ((V *)wide)[i] = mulf(((V *)wide)[i], scale_p[i]);
-    big_f32_matrix(dsp_ctx, st, wide, small, 1024, 512, 1);
-    for (int i = 0; i < 16; i++) ((V *)$0)[i] = addf(((const V *)$1)[i], ((const V *)small)[i]);
-""",
-  )
-  res = Tensor.custom_kernel(y, x, state, fxn=fxn)
-  return res[0], res[2]
-
-def big_head_linear(x:Tensor, state:Tensor, out_dim:int, scaled:bool=False) -> tuple[Tensor, Tensor]:
-  """Policy head 16-bit streamed float32 linear projection (+ optional scalar scale from head_cursor)."""
+def big_head_linear(x:Tensor, state:Tensor, in_dim:int, out_dim:int, bits:int=16) -> tuple[Tensor, Tensor]:
+  """Policy head streamed float32 HMX linear projection (8-bit or 16-bit weights from the continuous DMA stream)."""
+  planes = 2 if bits == 16 else 1
   out = Tensor.empty(out_dim, dtype=dtypes.float, device=x.device)
-  scale_code = ""
-  if scaled:
-    scale_code = f"""
-    const float *sc = st->head_cursor; st->head_cursor += {out_dim};
-    for (int i = 0; i < {out_dim}; i++) ((float *)$0)[i] *= sc[i];
-"""
   fxn = dsp_kernel(
-    f"big_head_lin_{out_dim}_{'s' if scaled else 'n'}",
+    f"big_head_lin_{in_dim}x{out_dim}_b{bits}",
     toplevel=BIG_HEAD_F32_C,
-    body=f"""
-    BigState *st = (BigState *)$2;
-    big_f32_matrix(dsp_ctx, st, (const float *)$1, (float *)$0, 512, {out_dim}, 2);
-    {scale_code}
-""",
+    body=f"big_f32_matrix(dsp_ctx, (BigState *)$2, (const float *)$1, (float *)$0, {in_dim}, {out_dim}, {planes});",
   )
   res = Tensor.custom_kernel(out, x, state, fxn=fxn)
   return res[0], res[2]
-
-def big_pack_outputs(lanes_etc:Tensor, pose:Tensor, plan:Tensor, lead:Tensor,
-                     lead_prob:Tensor, desire_st:Tensor, action:Tensor, state:Tensor) -> Tensor:
-  """Pack the 7 policy head tensors into openpilot's 2066-float output vector and verify stream drain."""
-  out = Tensor.empty(2066, dtype=dtypes.float, device=lanes_etc.device)
-  fxn = dsp_kernel(
-    "big_pack_outputs",
-    toplevel=BIG_STATE_C,
-    body="""
-    float *o = (float *)$0;
-    const float *lanes = (const float *)$1, *pose = (const float *)$2, *plan = (const float *)$3;
-    const float *lead = (const float *)$4, *lprob = (const float *)$5, *dst = (const float *)$6, *act = (const float *)$7;
-    for (int i = 0; i < 887; i++) o[i] = lanes[i];
-    for (int i = 0; i < 12; i++) o[887 + i] = pose[i];
-    for (int i = 0; i < 18; i++) o[899 + i] = lanes[887 + i];
-    for (int i = 0; i < 990; i++) o[917 + i] = plan[i];
-    for (int i = 0; i < 144; i++) o[1907 + i] = lead[i];
-    for (int i = 0; i < 3; i++) o[2051 + i] = lprob[i];
-    for (int i = 0; i < 8; i++) o[2054 + i] = dst[i];
-    for (int i = 0; i < 4; i++) o[2062 + i] = act[i];
-    (void)$8;
-""",
-  )
-  return Tensor.custom_kernel(out, lanes_etc, pose, plan, lead, lead_prob, desire_st, action, state, fxn=fxn)[0]
 
 # ***** Inter-frame KV Cache Precomputation (prepare_next) *****
 

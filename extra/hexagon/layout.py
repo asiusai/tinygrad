@@ -53,13 +53,24 @@ def split_i16(q:np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 def chunk_size(chunk:tuple) -> int:
   return sum(p.nbytes if isinstance(p, np.ndarray) else len(p) for p in chunk)
 
-def assemble(parts:list) -> np.ndarray:
-  out, at = np.empty(chunk_size(tuple(parts)), np.uint8), 0
+def assemble(parts:list, out:np.ndarray|None=None) -> np.ndarray:
+  if out is None: out = np.empty(chunk_size(tuple(parts)), np.uint8)
+  at = 0
   for p in parts:
     data = p.reshape(-1).view(np.uint8) if isinstance(p, np.ndarray) else np.frombuffer(p, np.uint8)
     out[at:at + len(data)] = data
     at += len(data)
   return out
+
+def assemble_tensor(parts:list, device:str):
+  """Assemble packed weight parts directly into a host-mapped device Tensor (avoids 2x peak RAM copy)."""
+  from tinygrad import Tensor, dtypes
+  n = chunk_size(tuple(parts))
+  t = Tensor.empty(n, dtype=dtypes.uint8, device=device).realize()
+  if (host:=t._buffer()._storage.host) is not None:
+    assemble(parts, np.frombuffer(host.mv, np.uint8, n))
+    return t
+  return Tensor(assemble(parts), device=device).realize()
 
 class WeightArena:
   """Pack many 128-byte-aligned layer weight blobs into one contiguous DSP Tensor (1 MEM_MAP + 1 HCQ extern)."""

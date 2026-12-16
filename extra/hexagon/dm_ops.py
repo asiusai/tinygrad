@@ -2,49 +2,9 @@
 from __future__ import annotations
 from tinygrad import Tensor, dtypes
 from extra.hexagon.ops import dsp_kernel
-from extra.hexagon.primitives import HVX_FLOAT_C, HMX_F32_C
+from extra.hexagon.primitives import DMA_HMX_C, HMX_F32_C
 
-DM_COMMON_C = HVX_FLOAT_C + r"""
-static inline __attribute__((always_inline)) void hmx_bias(const void *bias) {
-  register const void *r0 __asm__("r0") = bias;
-  __asm__ volatile(".word 0x9200c3fe\n" :: "r"(r0) : "memory");
-}
-static inline __attribute__((always_inline)) void hmx_dot(const void *act, const void *weight, void *out, unsigned limit) {
-  register const void *r0 __asm__("r0") = act; register const void *r1 __asm__("r1") = weight;
-  register void *r2 __asm__("r2") = out; register unsigned r3 __asm__("r3") = limit; register unsigned r4 __asm__("r4") = limit / 2;
-  __asm__ volatile(".word 0x78004006, 0xa6e0c011\n"
-                   ".word 0x920043e0, 0x9201e4e0\n"
-                   ".word 0xa6e2e60a\n"
-                   :: "r"(r0), "r"(r1), "r"(r2), "r"(r3), "r"(r4) : "r6", "memory");
-}
-
-/* Fast DDR -> VTCM non-coherent user DMA (zero HVX usage on main thread, 21.6 GB/s) */
-static inline void dma_start(volatile DspDmaDesc *d, const void *src, void *dst, uint32_t bytes) {
-  d->next = 0;
-  d->control = bytes | (1u << 29);
-  d->src = (uint32_t)(uintptr_t)src;
-  d->dst = (uint32_t)(uintptr_t)dst;
-  __asm__ volatile("{ release(%0):st }" :: "r"(d) : "memory");
-  __asm__ volatile("dmstart(%0)" :: "r"(d) : "memory");
-}
-static inline void dma_chain(volatile DspDmaDesc *prev, volatile DspDmaDesc *d, const void *src, void *dst, uint32_t bytes) {
-  d->next = 0;
-  d->control = bytes | (1u << 29);
-  d->src = (uint32_t)(uintptr_t)src;
-  d->dst = (uint32_t)(uintptr_t)dst;
-  __asm__ volatile("{ release(%0):st }" :: "r"(d) : "memory");
-  __asm__ volatile("dmlink(%0,%1)" :: "r"(prev), "r"(d) : "memory");
-}
-static inline void dma_wait(volatile DspDmaDesc *d) {
-  unsigned st;
-  while (!(d->control >> 31)) __asm__ volatile("%0=dmpoll" : "=r"(st) :: "memory");
-}
-static inline void dma_to_vtcm(const void *src, void *dst, uint32_t bytes) {
-  if (!bytes) return;
-  DspDmaDesc d __attribute__((aligned(64)));
-  dma_start(&d, src, dst, bytes);
-  dma_wait(&d);
-}
+DM_COMMON_C = DMA_HMX_C + r"""
 static inline void dma_pw_start(volatile DspDmaDesc d[2], const void *pw_ddr, V *w_space, int in_tiles, int out_tiles, V **w_out, V **b_out) {
   const int w_vecs = EVEN(in_tiles) * out_tiles * 16;
   const int b_vecs = out_tiles * 4;
@@ -122,12 +82,6 @@ static void pw_layer_2hvx(DspCtx *ctx, const V *in, const V *skip, V *out, const
 
 /* 16-bit quantized GeLU LUT64 */
 typedef struct { V limit, shift, gain, size, zero; } GeluChannels;
-static inline VV lut64(V index, V table) {
-  VV r = Q6_Wh_vlut16_VbVhR(index, table, 0);
-  r = Q6_Wh_vlut16or_WhVbVhR(r, index, table, 1);
-  r = Q6_Wh_vlut16or_WhVbVhR(r, index, table, 2);
-  return Q6_Wh_vlut16or_WhVbVhR(r, index, table, 3);
-}
 static __attribute__((noinline)) void gelu_range(const V *src, V *dst, const V table[3], const GeluChannels *channels,
                                                  int tiles, int channel_tiles, int first, int last) {
   const V sign = SIGN, low = Q6_Vh_vsplat_R(511), none = Q6_V_vzero(), c0 = table[0], c1 = table[1], c2 = table[2];
@@ -446,66 +400,26 @@ static inline void dm_ws_queue(DmWeightStream *s) {
   if (s->queued == s->count) return;
   const int i = s->queued++;
   volatile DspDmaDesc *d = &s->d[i % (DM_SLOTS + 1)];
-  d->next = 0;
-  d->control = s->sizes[i] | (1u << 29);
-  d->src = (uint32_t)(uintptr_t)(s->base + s->offset);
-  d->dst = (uint32_t)(uintptr_t)(s->vtcm + (i % DM_SLOTS) * DM_SLOT);
+  if (i == 0) dma_start(d, s->base + s->offset, s->vtcm + (i % DM_SLOTS) * DM_SLOT, s->sizes[i]);
+  else dma_chain(s->tail, d, s->base + s->offset, s->vtcm + (i % DM_SLOTS) * DM_SLOT, s->sizes[i]);
   s->offset += s->sizes[i];
-  __asm__ volatile("{ release(%0):st }" :: "r"(d) : "memory");
-  if (i == 0) __asm__ volatile("dmstart(%0)" :: "r"(d) : "memory");
-  else __asm__ volatile("dmlink(%0,%1)" :: "r"(s->tail), "r"(d) : "memory");
   s->tail = (DspDmaDesc *)d;
 }
 
 static inline uint8_t *dm_ws_wait(DmWeightStream *s) {
-  volatile DspDmaDesc *d = &s->d[s->used % (DM_SLOTS + 1)];
-  unsigned st;
-  while (!(d->control >> 31)) __asm__ volatile("%0=dmpoll" : "=r"(st) :: "memory");
+  dma_wait(&s->d[s->used % (DM_SLOTS + 1)]);
   return s->vtcm + (s->used % DM_SLOTS) * DM_SLOT;
 }
 
 static void dm_matrix_stream(DspCtx *ctx, DmWeightStream *s, const float *in, float *out, int rows, int inputs, int outputs, int planes) {
   V *const engine = (V *)(ctx->vtcm + (12288 + 1024) * 128);
   const int kt = inputs / 32, nt = outputs / 32, per_chunk = DM_SLOT / (kt * 1024 * planes + 1024);
-  const V sign = SIGN, magic = F(MAGIC);
   V step[34];
-  for (int r = 0; r < rows; r += 2) {
-    const V *a = (const V *)(in + r * inputs), *b = (const V *)(in + (r + 1) * inputs);
-    const V pa = Q6_Vw_vmax_VwVw(peak_vec(a, kt), F(1e-12f));
-    const V pb = r + 1 < rows ? Q6_Vw_vmax_VwVw(peak_vec(b, kt), F(1e-12f)) : F(1e-12f);
-    step[r] = mulf(pa, F(1.0f / 32767.0f)); step[r + 1] = mulf(pb, F(1.0f / 32767.0f));
-    const V ia = mulf(reciprocal_vec(pa), F(32767.0f)), ib = mulf(reciprocal_vec(pb), F(32767.0f));
-    for (int k = 0; k < kt; k++) {
-      V x = maddf(a[k], ia, magic), y = r + 1 < rows ? maddf(b[k], ib, magic) : magic;
-      engine[k * 16 + r / 2] = Q6_V_vxor_VV(Q6_Vh_vshuffe_VhVh(y, x), sign);
-    }
-  }
+  hmx_f32_quant_rows(in, engine, step, rows, inputs);
   uint8_t *const tiles = (uint8_t *)(engine + 640);
-  const V high = Q6_V_vsplat_R(0xffff), half = Q6_V_vsplat_R(32768);
   for (int first = 0; first < nt; first += per_chunk) {
     const int count = nt - first < per_chunk ? nt - first : per_chunk;
-    const uint8_t *w = dm_ws_wait(s), *words = w + count * kt * 1024 * planes;
-    for (int n = 0; n <= count; n++) {
-      if (n < count) {
-        uint8_t *set = tiles + (n & 1) * 6144;
-        if (planes == 2) hmx_sums16(engine, w + n * kt * 2048, set, words + n * 1024, kt * 2048 - 1, kt * 1024);
-        else hmx_sums8(engine, w + n * kt * 1024, set, words + n * 1024, kt * 2048 - 1);
-      }
-      if (!n) continue;
-      const uint8_t *t = words + (n - 1) * 1024, *set = tiles + ((n - 1) & 1) * 6144;
-      const V scale = ((const V *)t)[6], bias = ((const V *)t)[7];
-      for (int r = 0; r < rows; r++) {
-        const V C = ((volatile V *)set)[r / 2], N = ((volatile V *)set)[16 + r / 2], L = ((volatile V *)set)[32 + r / 2];
-        V c = r & 1 ? Q6_Vuw_vlsr_VuwR(C, 16) : Q6_V_vand_VV(C, high);
-        V f = r & 1 ? Q6_Vuw_vlsr_VuwR(N, 16) : Q6_V_vand_VV(N, high);
-        V l = r & 1 ? Q6_Vuw_vlsr_VuwR(L, 16) : Q6_V_vand_VV(L, high);
-        V k = Q6_Vw_vsub_VwVw(Q6_Vw_vsub_VwVw(Q6_Vw_vasl_VwR(c, 9), Q6_V_vsplat_R(1 << 24)), f);
-        V th = Q6_Vw_vadd_VwVw(f, Q6_Vw_vasl_VwR(Q6_Vw_vasr_VwR(Q6_Vw_vadd_VwVw(k, half), 16), 16));
-        V tl = Q6_Vw_vsub_VwVw(Q6_Vw_vasl_VwR(l, 5), Q6_V_vsplat_R((1 << 20) - 16 - 128));
-        V sum = planes == 2 ? maddf(to_float(th), F(256.0f), to_float(tl)) : maddf(to_float(th), F(256.0f), F(128.0f));
-        ((V *)(out + r * outputs))[first + n - 1] = maddf(mulf(sum, scale), step[r], bias);
-      }
-    }
+    hmx_f32_run_chunk(engine, tiles, dm_ws_wait(s), step, out, first, count, rows, kt, outputs, planes);
     s->used++;
     dm_ws_queue(s);
   }
@@ -724,64 +638,14 @@ def dm_head_stream_start(feat:Tensor, chunks:Tensor, sizes:Tensor, count:int) ->
   )
   return Tensor.custom_kernel(st, feat, chunks, sizes, fxn=fxn)[0]
 
-def dm_head_linear_stream(x:Tensor, stream_buf:Tensor, inputs:int, outputs:int, bits:int=16, act:str="none",
-                          arena:Tensor|None=None, curve_off:int=0) -> tuple[Tensor, Tensor]:
-  """Streamed float32 HMX linear layer (+ optional fused HVX GeLU or ReLU) for DM head."""
+def dm_head_linear_stream(x:Tensor, stream_buf:Tensor, inputs:int, outputs:int, bits:int=16) -> tuple[Tensor, Tensor]:
+  """Streamed float32 HMX linear layer for DM head."""
   planes = 2 if bits == 16 else 1
   out = Tensor.empty(outputs, dtype=dtypes.float, device=x.device)
-  act_code = ""
-  if act == "relu":
-    act_code = f"for (int i = 0; i < {outputs // 32}; i++) ((V *)$0)[i] = POSITIVE_V(((V *)$0)[i]);"
-  elif act == "gelu":
-    act_code = f"hvx_rectify_buf((const V *)$0, (V *)$0, {outputs // 32}, (const V *)((const uint8_t *)$3 + {curve_off}));"
   fxn = dsp_kernel(
-    f"dm_head_lin_{inputs}x{outputs}_b{bits}_{act}",
+    f"dm_head_lin_{inputs}x{outputs}_b{bits}",
     toplevel=DM_HEAD_STREAM_C,
-    body=f"""
-    dm_matrix_stream(dsp_ctx, (DmWeightStream *)$2, (const float *)$1, (float *)$0, 1, {inputs}, {outputs}, {planes});
-    {act_code}
-""",
+    body=f"dm_matrix_stream(dsp_ctx, (DmWeightStream *)$2, (const float *)$1, (float *)$0, 1, {inputs}, {outputs}, {planes});",
   )
-  if arena is not None:
-    res = Tensor.custom_kernel(out, x, stream_buf, arena, fxn=fxn)
-  else:
-    res = Tensor.custom_kernel(out, x, stream_buf, fxn=fxn)
+  res = Tensor.custom_kernel(out, x, stream_buf, fxn=fxn)
   return res[0], res[2]
-
-def dm_concat_calib(emb:Tensor, cam:Tensor, arena:Tensor, angles_off:int) -> Tensor:
-  """Append normalized 3-angle camera calibration to 512-d embedding -> float32[576]."""
-  out = Tensor.empty(576, dtype=dtypes.float, device=emb.device)
-  fxn = dsp_kernel(
-    "dm_concat_calib",
-    toplevel=HVX_FLOAT_C,
-    body=f"""
-    float *o = (float *)$0;
-    const float *e = (const float *)$1;
-    const float *cal = (const float *)((const uint8_t *)$2 + 1536 + 48 + 3840 + 8);
-    const float *ang = (const float *)((const uint8_t *)$3 + {angles_off});
-    for (int i = 0; i < 16; i++) ((V *)o)[i] = ((const V *)e)[i];
-    for (int i = 512; i < 576; i++) o[i] = i < 515 ? (cal[i - 512] - ang[i - 512]) * ang[i - 509] : 0.0f;
-""",
-  )
-  return Tensor.custom_kernel(out, emb, cam, arena, fxn=fxn)[0]
-
-def dm_pad_544_to_576(x:Tensor) -> Tensor:
-  """Zero-pad float32[544] -> float32[576] (64-aligned for HMX)."""
-  out = Tensor.empty(576, dtype=dtypes.float, device=x.device)
-  fxn = dsp_kernel(
-    "dm_pad_544_to_576",
-    toplevel=HVX_FLOAT_C,
-    body="for (int i = 0; i < 17; i++) ((V *)$0)[i] = ((const V *)$1)[i]; ((V *)$0)[17] = Q6_V_vzero();",
-  )
-  return Tensor.custom_kernel(out, x, fxn=fxn)[0]
-
-def dm_pack_output(logits:Tensor, emb:Tensor) -> Tensor:
-  """Pack DM outputs: out[0:41] = logits[:41], out[41:553] = emb[:512]."""
-  out = Tensor.empty(553, dtype=dtypes.float, device=logits.device)
-  fxn = dsp_kernel(
-    "dm_pack_output",
-    toplevel=HVX_FLOAT_C,
-    body="float *o = (float *)$0; const float *l = (const float *)$1, *e = (const float *)$2; "
-         "for (int i = 0; i < 41; i++) o[i] = l[i]; for (int i = 0; i < 512; i++) o[41 + i] = e[i];",
-  )
-  return Tensor.custom_kernel(out, logits, emb, fxn=fxn)[0]

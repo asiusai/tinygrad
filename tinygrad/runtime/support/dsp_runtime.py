@@ -3,29 +3,24 @@
 # Self-contained: no proprietary Hexagon SDK headers required.
 from __future__ import annotations
 
-# Command buffer opcodes executed by RUN_BATCH (method 5)
+# Command buffer opcodes executed by RUN_BATCH (method 4)
 CMD_END = 0
-CMD_EXEC = 1         # (u32 op, u32 flags, u64 fn_slot_va, u64 args_va)  -- 24 bytes
-CMD_SIGNAL = 2       # (u32 op, u32 pad,   u64 addr,       u64 val)      -- 24 bytes
-CMD_TIMESTAMP = 3    # (u32 op, u32 pad,   u64 addr)                     -- 16 bytes
-CMD_WAIT = 4         # (u32 op, u32 pad,   u64 addr,       u64 val)      -- 24 bytes
+CMD_EXEC = 1         # (u32 op, u32 grid_x, u64 fn_slot_va, u64 args_va) -- 24 bytes
+CMD_SIGNAL = 2       # (u32 op, u32 pad,    u64 addr,       u64 val)     -- 24 bytes
+CMD_TIMESTAMP = 3    # (u32 op, u32 pad,    u64 addr)                    -- 16 bytes
+CMD_WAIT = 4         # (u32 op, u32 pad,    u64 addr,       u64 val)     -- 24 bytes
 CMD_MEM_BARRIER = 5  # (u32 op, u32 pad)                                 --  8 bytes
-CMD_CACHE_FLUSH = 6  # (u32 op, u32 size,  u64 addr)                     -- 16 bytes
-CMD_CACHE_INV = 7    # (u32 op, u32 size,  u64 addr)                     -- 16 bytes
 
-# Execution flags on CMD_EXEC
-FLAG_NEED_HVX = 1    # main thread holds HVX lock (standard tinygrad & single-thread HVX kernels)
+# Execution flags stored in the 16-byte program slot (fn_ptr, flags)
+FLAG_NEED_HVX = 1    # HVX kernel (single-thread if grid_x == 1, 2-worker parallel if grid_x > 1)
 FLAG_MULTI_HVX = 2   # 2-worker HVX thread pool active; main thread runs HMX + DMA without HVX lock
-FLAG_NO_HMX = 4      # kernel does not require HMX (informational; HMX lock is batch-scoped)
 
 # FastRPC methods exported by dsp_runtime.so (entry: tg_dsp_invoke)
 RT_OPEN = 0
 RT_CLOSE = 1
 RT_INIT_ENGINE = 2   # in[0]={u32 vtcm_bytes} -> out[0]={u64 vtcm_va, u64 vtcm_size, i64 rc}
 RT_LOAD_KERNEL = 3   # in[0]=name\0, in[1]=sym\0 -> out[0]={u64 dl_handle, u64 fn_ptr}, out[1]=err_msg
-RT_UNLOAD_KERNEL = 4 # in[0]={u64 dl_handle} -> out[0]={i64 rc}
-RT_RUN_BATCH = 5     # in[0]={u64 cmdbuf_va, u64 cmdbuf_bytes} -> out[0]={i64 rc, u64 total_us}
-RT_FLUSH_RANGE = 6   # in[0]={u64 va, u64 size, u64 op} -> out[0]={i64 rc}
+RT_RUN_BATCH = 4     # in[0]={u64 cmdbuf_va, u64 cmdbuf_bytes} -> out[0]={i64 rc, u64 total_us}
 
 DSP_LD = """PHDRS { code PT_LOAD FLAGS(5); data PT_LOAD FLAGS(6); dyn PT_DYNAMIC FLAGS(6); }
 SECTIONS {
@@ -89,33 +84,21 @@ typedef struct DspCtx {
   int  (*hvx_lock)(int wait);
   int  (*hvx_unlock)(void);
 
-  /* Timing, cache, memory, scalar math */
+  /* Timing, memory, scalar math */
   uint64_t (*time_us)(void);
-  void (*dcache_clean_inv)(const void *p, uint32_t n);
-  void (*dcache_inv)(const void *p, uint32_t n);
   void *(*memalign)(unsigned align, unsigned size);
   void (*free)(void *p);
   float (*sqrtf_fn)(float);
   float (*expf_fn)(float);
-
-  /* Persistent cross-kernel / cross-batch pointers (e.g. KV cache, ring state) */
-  void *user_state[16];
 } DspCtx;
 
-typedef void (*DspKernelFn)(DspCtx *ctx, const uint64_t *args);
+typedef void (*DspKernelFn)(DspCtx *ctx, const uint64_t *args, int gid);
 
-/* Synchronized release primitives: syncht avoids 1.75x slowdown from Hexagon release(:at) */
-static inline __attribute__((unused)) void dsp_store_release(volatile int *p, int v) {
-  __asm__ volatile("{ syncht }" ::: "memory");
-  *p = v;
-}
-static inline __attribute__((unused)) int dsp_add_release(volatile int *p, int v) {
-  __asm__ volatile("{ syncht }" ::: "memory");
-  return __atomic_fetch_add(p, v, __ATOMIC_RELAXED);
-}
-static inline __attribute__((unused)) int dsp_load_acquire(volatile int *p) {
-  return __atomic_load_n(p, __ATOMIC_ACQUIRE);
-}
+/* Synchronized release primitives: syncht avoids 1.75x slowdown from Hexagon release(:at).
+   Macros (not static inline) so they inline identically into both HVX workers and target("no-hvx") main-thread functions. */
+#define dsp_store_release(p, v) do { __asm__ volatile("{ syncht }" ::: "memory"); *(volatile int *)(p) = (v); } while (0)
+#define dsp_add_release(p, v) ({ __asm__ volatile("{ syncht }" ::: "memory"); __atomic_fetch_add((p), (v), __ATOMIC_RELAXED); })
+#define dsp_load_acquire(p) __atomic_load_n((p), __ATOMIC_ACQUIRE)
 #endif
 """
 
@@ -178,37 +161,12 @@ static struct {
   void *power;
   unsigned grant;
   uint8_t *vtcm;
+  unsigned vtcm_req;
   unsigned vtcm_size;
 } E;
 
-static int open_engine(unsigned vtcm_bytes) {
+static int acquire_vtcm(unsigned vtcm_bytes, unsigned timeout_us) {
   if (E.grant) return 0;
-  /* HAP_power_request_t is 120 bytes (verified against Hexagon SDK 6.4.0.2 ABI) */
-  uint8_t r[120];
-  E.power = malloc(1);
-  memset(r, 0, sizeof(r));
-  r[0] = 12; /* HAP_power_set_DCVS_v3 */
-  r[8] = 1;  /* set_dcvs_enable */
-  r[9] = 0;  /* dcvs_enable = 0 */
-  r[10] = 16; /* HAP_DCVS_V2_PERFORMANCE_MODE */
-  r[11] = 1; /* set_latency */
-  *(int32_t *)(r + 12) = 100; /* latency = 100 us */
-  r[16] = 1; /* set_core_params */
-  r[20] = r[21] = r[22] = 7; /* target/min/max = HAP_DCVS_VCORNER_TURBO_PLUS */
-  r[36] = 1; /* set_bus_params */
-  r[40] = r[41] = r[42] = 7; /* target/min/max = HAP_DCVS_VCORNER_TURBO_PLUS */
-  int rc = HAP_power_set(E.power, r);
-
-  memset(r, 0, sizeof(r));
-  r[0] = 2; /* HAP_power_set_HVX */
-  r[8] = 1; /* power_up */
-  rc |= HAP_power_set(E.power, r);
-
-  memset(r, 0, sizeof(r));
-  r[0] = 13; /* HAP_power_set_HMX */
-  r[8] = 1;  /* power_up */
-  rc |= HAP_power_set(E.power, r);
-
   uint64_t attr[20];
   memset(attr, 0, sizeof(attr));
   int inited = 0;
@@ -216,34 +174,67 @@ static int open_engine(unsigned vtcm_bytes) {
   if (!inited && compute_resource_attr_init) compute_resource_attr_init(attr);
   if (compute_resource_attr_set_hmx_param) compute_resource_attr_set_hmx_param(attr, 1);
   if (compute_resource_attr_set_vtcm_param_v2) compute_resource_attr_set_vtcm_param_v2(attr, vtcm_bytes, vtcm_bytes, vtcm_bytes);
-  if (!compute_resource_acquire || !(E.grant = compute_resource_acquire(attr, 100000))) return 2;
+  if (!compute_resource_acquire || !(E.grant = compute_resource_acquire(attr, timeout_us))) return 2;
   void *base = 0;
   unsigned got_sz = 0;
   if (compute_resource_attr_get_vtcm_ptr_v2) compute_resource_attr_get_vtcm_ptr_v2(attr, &base, &got_sz);
   E.vtcm = (uint8_t *)base;
   E.vtcm_size = got_sz ? got_sz : vtcm_bytes;
-  return rc;
+  return 0;
+}
+
+static void release_vtcm(void) {
+  if (E.grant && compute_resource_release) compute_resource_release(E.grant);
+  E.grant = 0;
+  E.vtcm = 0;
+}
+
+static int open_engine(unsigned vtcm_bytes) {
+  E.vtcm_req = vtcm_bytes ? vtcm_bytes : (2u << 20);
+  if (!E.power) {
+    /* HAP_power_request_t is 120 bytes (verified against Hexagon SDK 6.4.0.2 ABI) */
+    uint8_t r[120];
+    E.power = malloc(1);
+    memset(r, 0, sizeof(r));
+    r[0] = 12; /* HAP_power_set_DCVS_v3 */
+    r[8] = 1;  /* set_dcvs_enable */
+    r[9] = 0;  /* dcvs_enable = 0 */
+    r[10] = 16; /* HAP_DCVS_V2_PERFORMANCE_MODE */
+    r[11] = 1; /* set_latency */
+    *(int32_t *)(r + 12) = 100; /* latency = 100 us */
+    r[16] = 1; /* set_core_params */
+    r[20] = r[21] = r[22] = 7; /* target/min/max = HAP_DCVS_VCORNER_TURBO_PLUS */
+    r[36] = 1; /* set_bus_params */
+    r[40] = r[41] = r[42] = 7; /* target/min/max = HAP_DCVS_VCORNER_TURBO_PLUS */
+    int rc = HAP_power_set(E.power, r);
+
+    memset(r, 0, sizeof(r));
+    r[0] = 2; /* HAP_power_set_HVX */
+    r[8] = 1; /* power_up */
+    rc |= HAP_power_set(E.power, r);
+
+    memset(r, 0, sizeof(r));
+    r[0] = 13; /* HAP_power_set_HMX */
+    r[8] = 1;  /* power_up */
+    rc |= HAP_power_set(E.power, r);
+    if (rc) return rc;
+  }
+  int rc = acquire_vtcm(E.vtcm_req, 1000000);
+  if (rc) return rc;
+  release_vtcm();
+  return 0;
 }
 
 static void close_engine(void) {
-  if (E.grant && compute_resource_release) compute_resource_release(E.grant);
+  release_vtcm();
   if (E.power) {
     if (HAP_power_destroy_client) HAP_power_destroy_client(E.power);
     free(E.power);
   }
-  E.grant = 0;
   E.power = 0;
-  E.vtcm = 0;
   E.vtcm_size = 0;
 }
 
-/* Cache helpers */
-static void rt_dcache_clean_inv(const void *p, uint32_t n) {
-  uintptr_t a = (uintptr_t)p & ~31u;
-  uintptr_t e = ((uintptr_t)p + n + 31u) & ~31u;
-  for (; a < e; a += 32) __asm__ volatile("dccleaninva(%0)" :: "r"(a) : "memory");
-  __asm__ volatile("syncht" ::: "memory");
-}
 static void rt_dcache_inv(const void *p, uint32_t n) {
   uintptr_t a = (uintptr_t)p & ~31u;
   uintptr_t e = ((uintptr_t)p + n + 31u) & ~31u;
@@ -446,20 +437,25 @@ static void init_ctx(void) {
   g_ctx.hvx_lock = qurt_hvx_lock;
   g_ctx.hvx_unlock = qurt_hvx_unlock;
   g_ctx.time_us = rt_time_us;
-  g_ctx.dcache_clean_inv = rt_dcache_clean_inv;
-  g_ctx.dcache_inv = rt_dcache_inv;
   g_ctx.memalign = memalign;
   g_ctx.free = free;
   g_ctx.sqrtf_fn = sqrtf;
   g_ctx.expf_fn = expf;
 }
 
+static void grid_worker(const DspJob *j, int worker, int idx) {
+  (void)worker;
+  ((DspKernelFn)(uintptr_t)j->p)(&g_ctx, (const uint64_t *)j->q, idx);
+}
+
 static int run_batch(const uint8_t *buf, uint32_t len, uint64_t *elapsed_out) {
-  if (!E.grant) {
+  if (!E.power) {
     int rc = open_engine(2u << 20);
     if (rc) return rc;
-    init_ctx();
   }
+  int rc = acquire_vtcm(E.vtcm_req ? E.vtcm_req : (2u << 20), 1000000);
+  if (rc) return rc;
+  init_ctx();
   g_dead = 0;
   g_tiles_done = 0;
   g_batch_started = HAP_perf_get_time_us();
@@ -470,19 +466,24 @@ static int run_batch(const uint8_t *buf, uint32_t len, uint64_t *elapsed_out) {
   /* hvx_mode: 0=none, 1=main thread holds HVX, 2=2-worker pool holds both HVX contexts */
   int hvx_mode = 0;
   uint32_t off = 0;
-  int rc = 0;
+  rc = 0;
 
   while (off + 4 <= len) {
     uint32_t op = *(const uint32_t *)(buf + off);
     if (op == 0 /* CMD_END */) break;
     if (op == 1 /* CMD_EXEC */) {
       if (off + 24 > len) { rc = -10; break; }
-      uint32_t flags = *(const uint32_t *)(buf + off + 4);
+      uint32_t grid_x = *(const uint32_t *)(buf + off + 4);
       uint64_t fn_slot_va = *(const uint64_t *)(buf + off + 8);
       uint64_t args_va = *(const uint64_t *)(buf + off + 16);
       off += 24;
 
-      int want_mode = (flags & 2u /* FLAG_MULTI_HVX */) ? 2 : 1;
+      const uint64_t *slot = (const uint64_t *)(uintptr_t)fn_slot_va;
+      uint64_t fn_ptr = slot[0], flags = slot[1];
+      if (!fn_ptr) { rc = -11; break; }
+
+      int is_team = (flags & 2u /* FLAG_MULTI_HVX */) != 0;
+      int want_mode = (is_team || grid_x > 1u) ? 2 : 1;
       if (hvx_mode != want_mode) {
         if (hvx_mode == 2) team_stop();
         else if (hvx_mode == 1) qurt_hvx_unlock();
@@ -491,10 +492,14 @@ static int run_batch(const uint8_t *buf, uint32_t len, uint64_t *elapsed_out) {
         hvx_mode = want_mode;
       }
 
-      uint64_t fn_ptr = *(const uint64_t *)(uintptr_t)fn_slot_va;
-      if (!fn_ptr) { rc = -11; break; }
-      DspKernelFn fn = (DspKernelFn)(uintptr_t)fn_ptr;
-      fn(&g_ctx, (const uint64_t *)(uintptr_t)args_va);
+      if (!is_team && grid_x > 1u) {
+        DspJob gj = {0};
+        gj.p = (const void *)(uintptr_t)fn_ptr;
+        gj.q = (const void *)(uintptr_t)args_va;
+        rt_finish(rt_post(grid_worker, &gj, (int)grid_x, 0, 0, 0, -1));
+      } else {
+        ((DspKernelFn)(uintptr_t)fn_ptr)(&g_ctx, (const uint64_t *)(uintptr_t)args_va, 0);
+      }
       if (dsp_load_acquire(&g_dead)) { rc = 7; break; }
     } else if (op == 2 /* CMD_SIGNAL */) {
       if (off + 24 > len) { rc = -12; break; }
@@ -524,20 +529,6 @@ static int run_batch(const uint8_t *buf, uint32_t len, uint64_t *elapsed_out) {
       off += 8;
       if (hvx_mode == 2) rt_team_reset();
       __asm__ volatile("{ syncht }" ::: "memory");
-    } else if (op == 6 /* CMD_CACHE_FLUSH */) {
-      if (off + 16 > len) { rc = -15; break; }
-      uint32_t sz = *(const uint32_t *)(buf + off + 4);
-      uint64_t addr = *(const uint64_t *)(buf + off + 8);
-      off += 16;
-      if (hvx_mode == 2) rt_team_reset();
-      __asm__ volatile("{ syncht }" ::: "memory");
-      rt_dcache_clean_inv((const void *)(uintptr_t)addr, sz);
-    } else if (op == 7 /* CMD_CACHE_INV */) {
-      if (off + 16 > len) { rc = -17; break; }
-      uint32_t sz = *(const uint32_t *)(buf + off + 4);
-      uint64_t addr = *(const uint64_t *)(buf + off + 8);
-      off += 16;
-      rt_dcache_inv((const void *)(uintptr_t)addr, sz);
     } else {
       rc = -16;
       break;
@@ -547,6 +538,7 @@ static int run_batch(const uint8_t *buf, uint32_t len, uint64_t *elapsed_out) {
   if (hvx_mode == 2) team_stop();
   else if (hvx_mode == 1) qurt_hvx_unlock();
   if (compute_resource_hmx_unlock) compute_resource_hmx_unlock(E.grant);
+  release_vtcm();
 
   /* Clean & invalidate DSP L1+L2 dcache once per batch: makes all DSP writes immediately visible
      to dma-coherent ARM64 CPU (0.04 ms zero-copy mmap reads) and leaves DSP cache clean for next batch. */
@@ -555,6 +547,7 @@ static int run_batch(const uint8_t *buf, uint32_t len, uint64_t *elapsed_out) {
   return rc;
 }
 
+__attribute__((visibility("default")))
 int tg_dsp_invoke(Handle h, unsigned sc, Arg *a) {
   (void)h;
   unsigned method = (sc >> 24) & 31, ins = (sc >> 16) & 255, outs = (sc >> 8) & 255;
@@ -595,13 +588,7 @@ int tg_dsp_invoke(Handle h, unsigned sc, Arg *a) {
     }
     return 0;
   }
-  if (method == 4 /* RT_UNLOAD_KERNEL */) {
-    void *dh = (void *)(uintptr_t)(*(const uint64_t *)a[0].b.p);
-    int rc = dh ? dlclose(dh) : 0;
-    if (outs >= 1 && a[ins].b.n >= 8) *(int64_t *)a[ins].b.p = rc;
-    return 0;
-  }
-  if (method == 5 /* RT_RUN_BATCH */) {
+  if (method == 4 /* RT_RUN_BATCH */) {
     const uint64_t *in = (const uint64_t *)a[0].b.p;
     const uint8_t *cmdbuf = (const uint8_t *)(uintptr_t)in[0];
     uint32_t cmdlen = (uint32_t)in[1];
@@ -613,12 +600,6 @@ int tg_dsp_invoke(Handle h, unsigned sc, Arg *a) {
       out[1] = (int64_t)us;
     }
     return rc;
-  }
-  if (method == 6 /* RT_FLUSH_RANGE */) {
-    const uint64_t *in = (const uint64_t *)a[0].b.p;
-    int rc = qurt_mem_cache_clean((unsigned int)in[0], (unsigned int)in[1], (int)in[2], 1);
-    if (outs >= 1 && a[ins].b.n >= 8) *(int64_t *)a[ins].b.p = rc;
-    return 0;
   }
   return -2;
 }

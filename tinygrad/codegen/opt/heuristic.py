@@ -114,11 +114,12 @@ def hand_coded_optimizations(k:Scheduler) -> Scheduler:
 
   # potentially do more upcasts of non reduce axes based on a heuristic
   is_dsp = k.ren.target.device == "DSP"
+  dsp_vec = max(4, 128 // max((b.dtype.itemsize for b in k.bufs), default=1)) if is_dsp else 4
   upcasted_axis: set[int] = set()
   while resolve(prod(k.full_shape[i] for i in k.upcastable_dims()) >= 1024) and (k.upcast_size() < 32):
     xb_choices = []
-    # consider all upcastable axes with 3 or 4 upcast (128 on the DSP)
-    for axis, upcast_amount in itertools.product(k.upcastable_dims(), ([128] if not len(upcasted_axis) else []) if is_dsp else [3,4]):
+    # consider all upcastable axes with 3 or 4 upcast (128-byte HVX register width on DSP)
+    for axis, upcast_amount in itertools.product(k.upcastable_dims(), ([dsp_vec] if not len(upcasted_axis) else []) if is_dsp else [3,4]):
       # if we haven't upcasted it, it mods, and buffer has stride 0 on axis while having no stride 0 in the upcasted axis already
       if axis in upcasted_axis or k.full_shape[axis]%upcast_amount != 0: continue
       rng = k.rngs[axis]
@@ -159,8 +160,11 @@ def hand_coded_optimizations(k:Scheduler) -> Scheduler:
   except KernelOptError: pass
 
   # if nothing at all is upcasted and it's easy to, do an upcast
-  if not k.axes_of(AxisType.UPCAST) and (axes:=k.upcastable_dims()) and k.full_shape[axes[-1]] % 4 == 0:
-    k.apply_opt(Opt(OptOps.SPLIT, axes[-1], (4, AxisType.UPCAST)))
+  if not k.axes_of(AxisType.UPCAST) and (axes:=k.upcastable_dims()):
+    if is_dsp and dsp_vec > 4 and k.full_shape[axes[-1]] % dsp_vec == 0:
+      k.apply_opt(Opt(OptOps.SPLIT, axes[-1], (dsp_vec, AxisType.UPCAST)))
+    elif k.full_shape[axes[-1]] % 4 == 0:
+      k.apply_opt(Opt(OptOps.SPLIT, axes[-1], (4, AxisType.UPCAST)))
 
   # **** local groups ****
 

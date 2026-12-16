@@ -5,7 +5,7 @@ from tinygrad.device import BufferStorage, MMIOInterface, BufferSpec, Compiled, 
 from tinygrad.renderer import Compiler, TinyELF
 from tinygrad.dtype import dtypes, AddrSpace
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo, uopfunc
-from tinygrad.helpers import getenv, round_up, mv_address, to_mv, cpu_objdump, system, DEBUG, suppress_finalizing, Target, unwrap, to_name, diskcache
+from tinygrad.helpers import getenv, round_up, mv_address, to_mv, cpu_objdump, system, DEBUG, suppress_finalizing, Target, unwrap, to_name, diskcache, all_same
 from tinygrad.renderer.cstyle import ClangRenderer
 from tinygrad.engine.realize import get_call_kernel_args
 from tinygrad.runtime.support.hcq2 import HWQueue, unwrap_view, pack_args, patch, make_program
@@ -14,7 +14,7 @@ from tinygrad.runtime.support.dsp_runtime import (
   DSP_LD, DSP_CTX_HEADER, DSP_RUNTIME_C,
   CMD_EXEC, CMD_SIGNAL, CMD_TIMESTAMP, CMD_WAIT, CMD_MEM_BARRIER,
   FLAG_NEED_HVX, FLAG_MULTI_HVX,
-  RT_CLOSE, RT_INIT_ENGINE, RT_LOAD_KERNEL, RT_UNLOAD_KERNEL, RT_RUN_BATCH, RT_FLUSH_RANGE,
+  RT_CLOSE, RT_INIT_ENGINE, RT_LOAD_KERNEL, RT_RUN_BATCH,
 )
 if getenv("IOCTL"): import extra.dsp.run # noqa: F401 # pylint: disable=unused-import
 
@@ -76,6 +76,7 @@ def _find_shell() -> pathlib.Path:
   candidates = [
     *([] if not (s:=getenv("DSP_SHELL", "")) else [s]),
     "/data/openpilot/openpilot/selfdrive/npu/models/fastrpc_shell_unsigned_3",
+    "/usr/share/vamos/fastrpc_shell_unsigned_3",
     "/usr/lib/vamos/fastrpc_shell_unsigned_3",
     "/lib/firmware/fastrpc_shell_unsigned_3",
     "/dsp/cdsp/fastrpc_shell_unsigned_3",
@@ -92,13 +93,14 @@ class DSPCompiler(Compiler):
     self.arch, self.mock = arch or "v68", mock
     self.cc = _find_tool("DSP_CC", ("clang-18", "clang-20", "clang-22", "clang")) or "clang"
     self.lld = None if mock else _find_tool("DSP_LD", ("ld.lld-18", "ld.lld-20", "ld.lld-22", "ld.lld"))
-    super().__init__(None if mock else f"compile_dsp_{self.arch}_{'lld' if self.lld else 'pyelf'}")
+    cc_name = os.path.basename(self.cc)
+    super().__init__(None if mock else f"compile_dsp_{self.arch}_qfloat_{cc_name}_{'lld' if self.lld else 'pyelf'}")
 
   def _compile_obj(self, src:str, hvx:bool=True) -> bytes:
-    hvx_flags = f"-mhvx={self.arch} -mhvx-length=128b" if hvx else ""
+    hvx_flags = f"-mhvx={self.arch} -mhvx-length=128b" + (" -mhvx-qfloat" if not self.mock else "") if hvx else ""
     with tempfile.NamedTemporaryFile(suffix=".o", delete=True) as f:
       system(f"{self.cc} --target=hexagon -mcpu=hexagon{self.arch} {hvx_flags} -O3 -fno-builtin -ffreestanding "
-             f"-fno-stack-protector -fPIC -Wno-unused-function -x c -c - -o {f.name}", input=src.encode())
+             f"-fno-stack-protector -fPIC -fvisibility=hidden -Wno-unused-function -x c -c - -o {f.name}", input=src.encode())
       return pathlib.Path(f.name).read_bytes()
 
   def _link_so(self, obj:bytes) -> bytes:
@@ -126,25 +128,57 @@ class DSPCompiler(Compiler):
 
   def disassemble(self, lib:bytes): return cpu_objdump(lib, "llvm-objdump")
 
-def _is_dsp_toplevel(u:UOp) -> bool:
-  return u.op is Ops.CALL and u.body.op is Ops.NATIVE and u.body.arg.fmt and isinstance(u.body.arg.code, str) and \
-    u.body.arg.code.startswith("/*DSP_TOPLEVEL*/")
+@dataclass(frozen=True)
+class DSPNative:
+  """Typed NativeInfo payload for Hexagon DSP custom kernels (body, optional C header definitions, and 2xHVX team flag)."""
+  body: str
+  header: str = ""
+  team: bool = False
 
-def _is_dsp_multi_hvx(u:UOp) -> bool:
-  return u.op is Ops.CALL and u.body.op is Ops.NATIVE and u.body.arg.fmt and u.body.arg.code == "/*DSP_MULTI_HVX*/"
+_HVX_VEC_DTYPES = (dtypes.float, dtypes.int32, dtypes.uint32, dtypes.int16, dtypes.uint16, dtypes.int8, dtypes.uint8)
+_HVX_VEC_OPS = {Ops.ADD, Ops.SUB, Ops.MUL, Ops.NEG, Ops.AND, Ops.OR, Ops.XOR}
+_HVX_CMP_OPS = {Ops.CMPLT, Ops.CMPNE, Ops.CMPEQ}
+
+def _hvx_revectorize(x:UOp) -> UOp|None:
+  # Lift 128-byte lane-wise STACKs back into native HVX ext_vector_type ops so Clang emits vmem + vmpy/vadd/vmax.sf.
+  n, dt = len(x.src), x.dtype
+  if n < 2 or dt not in _HVX_VEC_DTYPES or n * dt.itemsize != 128 or all_same(x.src): return None
+  # Identity: STACK(v[0], v[1], ..., v[n-1]) -> v
+  if all(s.op is Ops.INDEX and s.src[1].op is Ops.CAST and s.src[1].src[0].op is Ops.CONST and s.src[1].src[0].val == i for i, s in enumerate(x.src)):
+    if all_same([s.src[0] for s in x.src]) and x.src[0].src[0].shape == (n,) and x.src[0].src[0].dtype == dt: return x.src[0].src[0]
+  op = x.src[0].op
+  if not all(s.op is op and s.dtype == dt and len(s.src) == len(x.src[0].src) for s in x.src): return None
+  if op in _HVX_VEC_OPS:
+    return UOp(op, src=tuple(UOp.stack(*(s.src[k] for s in x.src)) for k in range(len(x.src[0].src))))
+  if op is Ops.FDIV and dt is dtypes.float and all_same([s.src[1] for s in x.src]):
+    inv = UOp(Ops.FDIV, src=(UOp.const(1.0, dt), x.src[0].src[1]))
+    return UOp(Ops.MUL, src=(UOp.stack(*(s.src[0] for s in x.src)), UOp.stack(*((inv,) * n))))
+  if op is Ops.WHERE:
+    conds = [s.src[0] for s in x.src]
+    if all_same(conds):
+      return UOp(Ops.WHERE, src=(conds[0], UOp.stack(*(s.src[1] for s in x.src)), UOp.stack(*(s.src[2] for s in x.src))))
+    cop = conds[0].op
+    if cop in _HVX_CMP_OPS and all(c.op is cop and all(y.dtype == dt or y.op is Ops.CONST for y in c.src) for c in conds):
+      c0 = UOp.stack(*(c.src[0].cast(dt) if c.src[0].op is Ops.CONST else c.src[0] for c in conds))
+      c1 = UOp.stack(*(c.src[1].cast(dt) if c.src[1].op is Ops.CONST else c.src[1] for c in conds))
+      return UOp(Ops.WHERE, src=(UOp(cop, src=(c0, c1)), UOp.stack(*(s.src[1] for s in x.src)), UOp.stack(*(s.src[2] for s in x.src))))
+  return None
 
 class DSPRenderer(ClangRenderer):
   # Do NOT set align_value(128) on arbitrary global buffers: Hexagon vmem silently masks addr & ~127 if sub-allocated < 128B.
   buffer_suffix = " restrict"
-  kernel_typedef = "__attribute__((noinline)) void"
-  extra_args = ["DspCtx *dsp_ctx"]
+  kernel_typedef = "static __attribute__((noinline)) void"
+  code_for_workitem = {"g": lambda x: "dsp_gid"}
+  extra_args = ["DspCtx *dsp_ctx", "int dsp_gid"]
   packed_args = False
   type_map = { **ClangRenderer.type_map, dtypes.uint64: "unsigned long long", dtypes.int64: "long long" }
-  code_for_op = {k:v for k,v in ClangRenderer.code_for_op.items() if k != Ops.SQRT}
+  code_for_op = {**ClangRenderer.code_for_op, Ops.SQRT: lambda x,dtype: f"dsp_ctx->sqrtf_fn({x})" if dtype == dtypes.float32 else f"(double)dsp_ctx->sqrtf_fn((float)({x}))"}
+  extra_matcher = PatternMatcher([(UPat(Ops.STACK, name="x"), _hvx_revectorize)]) + ClangRenderer.extra_matcher
 
   string_rewrite = PatternMatcher([
     (UPat(Ops.CALL, src=(UPat(Ops.NATIVE, name="f"),), allow_any_len=True, name="x"), lambda ctx,x,f:
-     "" if f.arg.fmt and isinstance(f.arg.code, str) and (f.arg.code.startswith("/*DSP_TOPLEVEL*/") or f.arg.code == "/*DSP_MULTI_HVX*/") else None),
+     f.arg.code.body.format(*[ctx[y] for y in x.src[1:]]) if isinstance(f.arg.code, DSPNative) else None),
+    (UPat(Ops.STACK, name="x"), lambda ctx,x: f"({ctx.render_type(x)})({ctx[x.src[0]]})" if len(x.src) > 1 and all_same(x.src) else None),
   ]) + ClangRenderer.string_rewrite
 
   def __init__(self, target:Target):
@@ -154,6 +188,9 @@ class DSPRenderer(ClangRenderer):
   def render_vector_prefix(self, dt, count:int) -> str:
     # Hexagon scalar memd/HVX vmem fault or mask bits on unaligned addresses; element alignment keeps coalesced strided loads safe.
     vec = self._render_dtype(dt, count, AddrSpace.REG)
+    if dt is dtypes.bool and count in (32, 64, 128):
+      base, align = {32: ("int", 4), 64: ("short", 2), 128: ("signed char", 1)}[count]
+      return f"typedef {base} {vec} __attribute__((aligned({align}),ext_vector_type({count})));"
     return f"typedef {self.render_dtype(dt)} {vec} __attribute__((aligned({dt.itemsize}),ext_vector_type({count})));"
 
   def _render_defines(self, uops) -> list[str]:
@@ -161,28 +198,27 @@ class DSPRenderer(ClangRenderer):
     defs = [DSP_CTX_HEADER]
     if has_native: defs += ["#include <hexagon_types.h>", "#include <hvx_hexagon_protos.h>"]
     defs += super()._render_defines(uops)
-    # Hoist top-level C helper definitions (e.g., 2xHVX worker functions) emitted by custom kernels
     seen: set[str] = set()
     for u in uops:
-      if _is_dsp_toplevel(u) and u.body.arg.code not in seen:
-        seen.add(u.body.arg.code)
-        defs.append(u.body.arg.code)
+      if u.op is Ops.CALL and u.body.op is Ops.NATIVE and isinstance(c:=u.body.arg.code, DSPNative) and c.header and c.header not in seen:
+        seen.add(c.header)
+        defs.append(c.header)
     return defs
 
   def render_kernel(self, function_name, kernel, bufs, uops, prefix=None) -> str:
-    multi_hvx = any(_is_dsp_multi_hvx(u) for u in uops)
+    team = any(u.op is Ops.CALL and u.body.op is Ops.NATIVE and isinstance(u.body.arg.code, DSPNative) and u.body.arg.code.team for u in uops)
     defines = "\n".join(self._render_defines(uops))
     saved_typedef = self.kernel_typedef
-    if multi_hvx: self.kernel_typedef = '__attribute__((noinline, target("no-hvx"))) void'
+    if team: self.kernel_typedef = 'static __attribute__((noinline, target("no-hvx"))) void'
     try: body = self._render_body(function_name, kernel, bufs, uops, prefix)
     finally: self.kernel_typedef = saved_typedef
-    marker = "/*DSP_MULTI_HVX*/\n" if multi_hvx else ""
-    entry_sym = f"__tg_entry_{hashlib.sha256((marker + defines + body).encode()).hexdigest()[:12]}"
-    entry = self._render_entry_for(function_name, entry_sym, bufs, multi_hvx)
-    return marker + defines + "\n" + body + "\n" + entry
+    sym_prefix = "__tg_team_" if team else "__tg_entry_"
+    entry_sym = f"{sym_prefix}{hashlib.sha256((defines + body).encode()).hexdigest()[:12]}"
+    entry = self._render_entry_for(function_name, entry_sym, bufs, team)
+    return defines + "\n" + body + "\n" + entry
 
-  def _render_entry_for(self, function_name:str, entry_sym:str, bufs:list[tuple[str,tuple[UOp,bool]]], multi_hvx:bool) -> str:
-    attr = ' __attribute__((target("no-hvx")))' if multi_hvx else ""
+  def _render_entry_for(self, function_name:str, entry_sym:str, bufs:list[tuple[str,tuple[UOp,bool]]], team:bool) -> str:
+    attr = ' __attribute__((visibility("default"), target("no-hvx")))' if team else ' __attribute__((visibility("default")))'
     call_args = []
     for i, (_, (u, mutable)) in enumerate(bufs):
       if u.addrspace == AddrSpace.GLOBAL:
@@ -191,8 +227,8 @@ class DSPRenderer(ClangRenderer):
       else:
         dt = self._render_dtype(u.dtype)
         call_args.append(f"*(const {dt} *)(const void *)&args[{i}]")
-    call_args.append("dsp_ctx")
-    return f"void{attr} {entry_sym}(DspCtx *dsp_ctx, const uint64_t *args) {{\n  {function_name}({', '.join(call_args)});\n}}"
+    call_args += ["dsp_ctx", "dsp_gid"]
+    return f"void{attr} {entry_sym}(DspCtx *dsp_ctx, const uint64_t *args, int dsp_gid) {{\n  {function_name}({', '.join(call_args)});\n}}"
 
   def supported_dtypes(self): return {d for d in super().supported_dtypes() if d not in dtypes.fp8s+(dtypes.bfloat16,)}
 
@@ -220,10 +256,9 @@ class DSPComputeQueue(HWQueue):
     kargs = get_call_kernel_args(call, prg, self.devs)
     rows = [(i * 8, a) for i, a in enumerate(kargs)]
     args_lin = UOp(Ops.LINEAR, src=tuple(pack_args(rows, max(8, len(kargs) * 8))), arg="kernargs")
-    src_str = prg.src[2].arg if len(prg.src) > 2 and isinstance(prg.src[2].arg, str) else ""
-    flags = FLAG_MULTI_HVX if src_str.startswith("/*DSP_MULTI_HVX*/") else FLAG_NEED_HVX
-    p = make_program(prg, 8, self.devs[0])
-    self.q(CMD_EXEC, flags, p.after(p.store(prg)).getaddr(self.devs), args_lin.getaddr(self.devs))
+    global_size, _ = prg.arg.launch_dims(call)
+    p = make_program(prg, 16, self.devs[0])
+    self.q(CMD_EXEC, global_size[0], p.after(p.store(prg)).getaddr(self.devs), args_lin.getaddr(self.devs))
 
   def submit(self, cmdbuf:UOp) -> UOp:
     ib, ib_off = unwrap_view(cmdbuf)
@@ -305,16 +340,17 @@ class DSPAllocator(Allocator['DSPDevice']):
     if getenv("MOCKDSP"): return DSPBuffer(buf.va_addr + offset, size)
     return buf + offset
 
-def _extract_entry_symbol(elf:bytes) -> str:
-  # Find the exported __tg_entry_* symbol from the Hexagon ELF32 .so dynamic string table.
-  idx = elf.find(b"__tg_entry_")
-  if idx < 0: raise RuntimeError("DSP ELF missing __tg_entry_* symbol")
-  end = elf.index(0, idx)
-  return elf[idx:end].decode()
+def _extract_entry_symbol(elf:bytes) -> tuple[str, int]:
+  # Find the exported __tg_entry_* or __tg_team_* symbol from the Hexagon ELF32 .so dynamic string table.
+  for prefix, flag in ((b"__tg_team_", FLAG_MULTI_HVX), (b"__tg_entry_", FLAG_NEED_HVX)):
+    if (idx:=elf.find(prefix)) >= 0:
+      return elf[idx:elf.index(0, idx)].decode(), flag
+  raise RuntimeError("DSP ELF missing __tg_entry_* / __tg_team_* symbol")
 
 class DSPDevice(Compiled):
   renderers = [DSPRenderer]
   timestamp_divider = 1.0  # HAP_perf_get_time_us() returns microseconds
+  _active_pid: int | None = None
 
   def __init__(self, device:str=""):
     if getenv("MOCKDSP"):
@@ -328,7 +364,7 @@ class DSPDevice(Compiled):
     self._files: dict[int, tuple[bytes, int]] = {}
     self._images: dict[str, bytes] = {}
     self._listener: threading.Thread | None = None
-    self._loaded_kernels: dict[bytes, tuple[int, int]] = {}  # lib_bytes -> (dl_handle, fn_ptr)
+    self._loaded_kernels: dict[bytes, tuple[int, int, int]] = {}  # lib_bytes -> (dl_handle, fn_ptr, flags)
     self._lock = threading.Lock()
     self.rt_handle: int = 0
     self.vtcm_va: int = 0
@@ -338,9 +374,13 @@ class DSPDevice(Compiled):
     super().__init__(device, DSPAllocator(self), None, arch="v68", props={"copy": 0})
     self.var_vals = {to_name(self.device, "fd"): self.rpc_fd, to_name(self.device, "rt_handle"): self.rt_handle}
     Compiled.pm_link += PatternMatcher([(UPat(Ops.ALLOC, name="p").store(UPat(Ops.PROGRAM, name="prg")), lambda p, prg, d=self:
-      p.store(UOp(Ops.BINARY, arg=struct.pack("<Q", d.load_kernel(prg.src[3].arg)))) if p.device == d.device else None)])
+      p.store(UOp(Ops.BINARY, arg=struct.pack("<QQ", *d.load_kernel(prg.src[3].arg)))) if p.device == d.device else None)])
 
   def _open_session(self):
+    pid = os.getpid()
+    if DSPDevice._active_pid == pid:
+      raise RuntimeError("DSP FastRPC session is already open in this process (a second INIT_CREATE crashes CDSP)")
+    DSPDevice._active_pid = pid
     shell = _find_shell().read_bytes()
     self.rpc_fd = os.open("/dev/fastrpc-cdsp", os.O_RDWR | os.O_CLOEXEC)
     try:
@@ -363,7 +403,7 @@ class DSPDevice(Compiled):
       if status != 0: raise RuntimeError(f"DSP cannot load runtime: {status:#x} {err.split(bytes(1))[0].decode(errors='replace')}")
       self.rt_handle = rt_h
 
-      # Power up HVX, HMX, DCVS v3 TURBO_PLUS, and acquire 2 MiB VTCM
+      # Power up HVX, HMX, DCVS v3 TURBO_PLUS, and verify 2 MiB VTCM availability
       out_init = bytearray(24)
       self._rpc_invoke(self.rt_handle, RT_INIT_ENGINE, [bytearray(struct.pack("<I", 2 << 20))], [out_init])
       self.vtcm_va, self.vtcm_size, rc = struct.unpack("<QQq", out_init)
@@ -446,10 +486,10 @@ class DSPDevice(Compiled):
         packed += bytes(-len(packed) % 8) + val[:sz].ljust(sz, b"\0")
       reply = bytes(packed)
 
-  def load_kernel(self, lib:bytes) -> int:
+  def load_kernel(self, lib:bytes) -> tuple[int, int]:
     with self._lock:
-      if (cached:=self._loaded_kernels.get(lib)) is not None: return cached[1]
-      entry_sym = _extract_entry_symbol(lib)
+      if (cached:=self._loaded_kernels.get(lib)) is not None: return cached[1], cached[2]
+      entry_sym, flags = _extract_entry_symbol(lib)
       kname = f"tg_{hashlib.sha256(lib).hexdigest()[:16]}.so"
       self._images[kname] = lib
       out_dl, err_dl = bytearray(16), bytearray(255)
@@ -457,19 +497,15 @@ class DSPDevice(Compiled):
       dh, fn_ptr = struct.unpack("<QQ", out_dl)
       if fn_ptr == 0:
         raise RuntimeError(f"DSP dlopen/dlsym failed for {kname}:{entry_sym}: {err_dl.split(b'\0')[0].decode(errors='replace')}")
-      self._loaded_kernels[lib] = (dh, fn_ptr)
-      return fn_ptr
-
-  def flush_range(self, dsp_va:int, size:int, op:int=2):
-    """Explicitly clean/invalidate DSP data cache range (op: 0=FLUSH, 1=INV, 2=FLUSH_INV)."""
-    out = bytearray(8)
-    self._rpc_invoke(self.rt_handle, RT_FLUSH_RANGE, [bytearray(struct.pack("<QQQ", dsp_va, size, op))], [out])
+      self._loaded_kernels[lib] = (dh, fn_ptr, flags)
+      return fn_ptr, flags
 
   def _wait_signal(self, sig:MMIOInterface|memoryview, value:int, timeout:int|None=None):
     # RUN_BATCH is synchronous and flushes DSP dcache before returning, so timeline must already be updated.
     if sig[0] < value: raise RuntimeError(f"DSP batch did not complete (timeline={sig[0]} < expected={value})")
 
   def _close_session(self):
+    if DSPDevice._active_pid == os.getpid(): DSPDevice._active_pid = None
     if self.rpc_fd >= 0:
       if self.rt_handle:
         with contextlib.suppress(OSError): self._rpc_invoke(self.rt_handle, RT_CLOSE)
@@ -510,6 +546,8 @@ return (void*)syscall((long)addr, length, prot, flags, fd, offset, 222); }}'''
 
 class MockDSPRenderer(DSPRenderer):
   extra_args = []
+  extra_matcher = ClangRenderer.extra_matcher
+  code_for_op = {k:v for k,v in ClangRenderer.code_for_op.items() if k != Ops.SQRT}
   def __init__(self, target:Target):
     self.target, self.compiler = target, DSPCompiler(arch=target.arch or "v65", mock=True)
   def _render_defines(self, uops) -> list[str]: return ClangRenderer._render_defines(self, uops)

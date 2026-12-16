@@ -1,19 +1,20 @@
-# Openpilot Big Driving ("Impala") model written in tinygrad using Hexagon v68 custom kernels.
+# Openpilot Big Driving ("Impala") model written in tinygrad using Hexagon v68 HMX/HVX custom kernels + pure tinygrad policy heads.
 # ConvNeXt-XL vision backbone (3, 3, 27, 3) + dual 4-layer causal Temporal Transformers + float32 Policy Heads.
 # Loads directly from big.safetensors into 1 params Tensor + 1 weight chunks Tensor + 1 persistent state Tensor.
 from __future__ import annotations
 import numpy as np
 from tinygrad import Tensor, TinyJit, dtypes
 from extra.hexagon.layout import (
-  read_safetensors, fields, assemble,
+  read_safetensors, fields, assemble_tensor,
   pack_big_pieces, pack_big_depthwise, pack_narrow_f32, pack_matrix_f32,
 )
+from extra.hexagon.ops import hvx_rectify
 from extra.hexagon.big_ops import (
   BIG_STATE_BYTES,
   big_reset, big_begin_frame,
   convnext_stem, convnext_banded_stage, convnext_downsample, convnext_stage, convnext_head_pool,
   temporal_transformer,
-  big_extract_features, big_head_mlp, big_head_linear, big_pack_outputs,
+  big_extract_features, big_head_linear,
   big_prepare_next,
 )
 
@@ -32,7 +33,7 @@ class BigDriving:
     self.output_slices = {k: slice(*v) for k, v in meta["output_slices"].items()}
     slot = meta["slot"]
 
-    # Pack parameters (norms, GeLU LUTs, depthwise 7x7, encoders, policy head params) & DMA weight chunks
+    # Pack backbone/temporal parameters & continuous DMA weight chunks
     params_parts, data_parts = [], []
     poff: dict[str, int] = {}
     off = 0
@@ -52,15 +53,33 @@ class BigDriving:
 
     self.poff = poff
     self.off_policy_off, self.on_policy_off, self.floats_off = meta["offsets"]
-    self.head_base_off = poff["output_networks"]
+
+    # Unpack float32 policy head norm/scale parameters into native tinygrad Tensors
+    on = np.ascontiguousarray(ts["output_networks"], np.float32)
+    cur = 0
+    def take_f32(n:int) -> Tensor:
+      nonlocal cur
+      t = Tensor(on[cur:cur + n].copy(), device=device).realize()
+      cur += n
+      return t
+    self.mlp_norm_w, self.mlp_norm_b, self.mlp_scale = [], [], []
+    self.out_scales: dict[str, Tensor] = {}
+    for i, out_scale in enumerate([None, None, ("pose", 32), ("plan", 992), ("lead", 160), None, None, ("action", 32)]):
+      self.mlp_norm_w.append(take_f32(512))
+      self.mlp_norm_b.append(take_f32(512))
+      self.mlp_scale.append(take_f32(1024))
+      if out_scale is not None: self.out_scales[out_scale[0]] = take_f32(out_scale[1])
+    assert cur == len(on)
+    self.gelu_curve = Tensor(np.ascontiguousarray(ts["curves.0"], np.float32), device=device).realize()
 
     table = np.ascontiguousarray(ts["table"], dtype=np.uint32)
     self.prep_count = int(meta["second"])
     self.run_count = int(len(table) - self.prep_count)
 
-    # Upload model weights & chunk tables once as contiguous DSP Tensors
-    self.params = Tensor(np.frombuffer(b"".join(params_parts), np.uint8).copy(), device=device).realize()
-    self.chunks = Tensor(assemble(data_parts), device=device).realize()
+    # Upload model weights & chunk tables once as contiguous DSP Tensors (zero-copy assemble directly into DMA-BUF)
+    self.params = assemble_tensor(params_parts, device)
+    self.chunks = assemble_tensor(data_parts, device)
+    del params_parts, data_parts
     self.table_run = Tensor(np.ascontiguousarray(table[:self.run_count].reshape(-1)), device=device).realize()
     self.table_prep = Tensor(np.ascontiguousarray(table[self.run_count:].reshape(-1)), device=device).realize()
 
@@ -80,6 +99,13 @@ class BigDriving:
       self.state, self.params, self.chunks, self.table_prep,
       self.prep_count, self.off_policy_off, self.on_policy_off,
     )
+
+  def _head_mlp(self, x:Tensor, s:Tensor, i:int) -> tuple[Tensor, Tensor]:
+    h = (x.layernorm(eps=1e-5) * self.mlp_norm_w[i] + self.mlp_norm_b[i]).contiguous()
+    h, s = big_head_linear(h, s, 512, 1024, bits=8)
+    h = (hvx_rectify(h, self.gelu_curve) * self.mlp_scale[i]).contiguous()
+    h, s = big_head_linear(h, s, 1024, 512, bits=8)
+    return (x + h).contiguous(), s
 
   def _forward(self, pixels:Tensor, controls:Tensor) -> Tensor:
     p = self.poff
@@ -103,24 +129,33 @@ class BigDriving:
     s = temporal_transformer(s, params, side=0, param_off=self.off_policy_off)
     s = temporal_transformer(s, params, side=1, param_off=self.on_policy_off)
 
-    # 4. Single-Precision Policy Heads (HVX + streamed HMX; 1 shared MLP .so, 1 automatic HVX mode switch)
-    mean, off, on, s = big_extract_features(s, params, self.head_base_off)
-    x, s = big_head_mlp(mean, s)
-    x, s = big_head_mlp(x, s)
-    lanes_etc, s = big_head_linear(x, s, 928)
-    h, s = big_head_mlp(x, s)
-    pose, s = big_head_linear(h, s, 32, scaled=True)
-    h, s = big_head_mlp(off, s)
-    plan, s = big_head_linear(h, s, 992, scaled=True)
-    h, s = big_head_mlp(off, s)
-    lead, s = big_head_linear(h, s, 160, scaled=True)
-    h, s = big_head_mlp(off, s)
-    lead_prob, s = big_head_linear(h, s, 32)
-    h, s = big_head_mlp(off, s)
-    desire_st, s = big_head_linear(h, s, 32)
-    h, s = big_head_mlp(on, s)
-    action, s = big_head_linear(h, s, 32, scaled=True)
-    return big_pack_outputs(lanes_etc, pose, plan, lead, lead_prob, desire_st, action, s)
+    # 4. Single-Precision Policy Heads (HMX linear layers + tinygrad-generated LayerNorm, scale, residual add, and output packing)
+    mean, off, on, s = big_extract_features(s)
+    x, s = self._head_mlp(mean, s, 0)
+    x, s = self._head_mlp(x, s, 1)
+    lanes_etc, s = big_head_linear(x, s, 512, 928, bits=16)
+    h, s = self._head_mlp(x, s, 2)
+    pose, s = big_head_linear(h, s, 512, 32, bits=16)
+    h, s = self._head_mlp(off, s, 3)
+    plan, s = big_head_linear(h, s, 512, 992, bits=16)
+    h, s = self._head_mlp(off, s, 4)
+    lead, s = big_head_linear(h, s, 512, 160, bits=16)
+    h, s = self._head_mlp(off, s, 5)
+    lead_prob, s = big_head_linear(h, s, 512, 32, bits=16)
+    h, s = self._head_mlp(off, s, 6)
+    desire_st, s = big_head_linear(h, s, 512, 32, bits=16)
+    h, s = self._head_mlp(on, s, 7)
+    action, s = big_head_linear(h, s, 512, 32, bits=16)
+    return Tensor.cat(
+      lanes_etc[:887],
+      (pose * self.out_scales["pose"])[:12],
+      lanes_etc[887:905],
+      (plan * self.out_scales["plan"])[:990],
+      (lead * self.out_scales["lead"])[:144],
+      lead_prob[:3],
+      desire_st[:8],
+      (action * self.out_scales["action"])[:4],
+    ).contiguous()
 
   def reset(self) -> None:
     """Reset frame history, desire state, and KV cache for a new drive."""

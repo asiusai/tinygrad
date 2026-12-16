@@ -1,16 +1,16 @@
-# Openpilot Driver Monitoring model written in tinygrad using Hexagon v68 custom kernels.
+# Openpilot Driver Monitoring model written in tinygrad using Hexagon v68 HMX/HVX custom kernels + pure tinygrad head ops.
 # Loads weights directly from monitoring.safetensors into 1 arena + 1 DMA stream and compiles into 1 HCQ2 batch.
 from __future__ import annotations
 import numpy as np
-from tinygrad import Tensor, TinyJit
+from tinygrad import Tensor, TinyJit, dtypes
 from extra.hexagon.layout import (
-  read_safetensors, fields, assemble, chunk_size, WeightArena,
+  read_safetensors, fields, assemble_tensor, chunk_size, WeightArena,
   pack_pointwise, pack_depthwise, pack_gelu_channels, pack_matrix_f32,
 )
+from extra.hexagon.ops import hvx_rectify
 from extra.hexagon.dm_ops import (
   dm_camera_stem, dm_conv3x3_s2_gelu, dm_pw_gelu, dm_inverted_block,
   dm_final_pool, dm_head_stream_start, dm_head_linear_stream,
-  dm_concat_calib, dm_pad_544_to_576, dm_pack_output,
 )
 
 # Inverted-bottleneck backbone architecture: (name, start_k, wide_tiles, mid_k, stride, out_tiles, residual)
@@ -30,12 +30,12 @@ DM_BLOCKS = [
 ]
 
 DM_HEAD_LAYERS = [
-  ("_vision._backbone.conv_head",  960, 1280, "gelu"),
-  ("_vision._backbone.classifier", 1280, 512, "none"),
-  ("heads.0.1",                    576,  832, "relu"),
-  ("heads.1.0",                    832,  544, "relu"),
-  ("heads.2.0",                    576,  320, "relu"),
-  ("heads.3",                      320,   64, "none"),
+  "_vision._backbone.conv_head",
+  "_vision._backbone.classifier",
+  "heads.0.1",
+  "heads.1.0",
+  "heads.2.0",
+  "heads.3",
 ]
 
 class DriverMonitoring:
@@ -43,12 +43,13 @@ class DriverMonitoring:
   def __init__(self, weights_path:str, device:str="DSP"):
     ts, meta = read_safetensors(weights_path)
     self.meta, self.device = meta, device
+    self.output_slices = {k: slice(*v) for k, v in meta["output_slices"].items()}
     slot = meta["slot"]
     ar = WeightArena()
 
     # Shared LUT tables
     self.tbl_off = ar.add(ts["gelu_table"])
-    self.gelu_curve_off = ar.add(np.ascontiguousarray(ts["curves"][128:256], np.float32))
+    self.gelu_curve = Tensor(np.ascontiguousarray(ts["curves"][128:256], np.float32), device=device).realize()
 
     # Stem layers (a0..a4)
     self.a0_pw_off = ar.add(pack_pointwise(fields(ts, "a0")))
@@ -83,18 +84,20 @@ class DriverMonitoring:
     hi = fields(ts, "head.inputs")
     self.pool_steps_off = ar.add(np.ascontiguousarray(hi["0"], np.float32))
     self.pool_zero_off = ar.add(np.ascontiguousarray(hi["1"], np.float32))
-    self.angles_off = ar.add(np.pad(np.ascontiguousarray(hi["2"], np.float32), (0, 32 - len(hi["2"]))))
+    angles = np.ascontiguousarray(hi["2"], np.float32)
+    self.ang_mean = Tensor(angles[:3].copy(), device=device).realize()
+    self.ang_inv_std = Tensor(angles[3:6].copy(), device=device).realize()
     self.arena = Tensor(ar.to_numpy(), device=device).realize()
 
     # Float32 head weights packed into one continuous DMA stream (3 x 512 KiB VTCM ring)
     chunks, self.head_bits = [], []
-    for name, _, _, _ in DM_HEAD_LAYERS:
+    for name in DM_HEAD_LAYERS:
       f = fields(ts, name)
       self.head_bits.append(16 if f["weight"].dtype == np.int16 else 8)
       c, _ = pack_matrix_f32(f, slot=slot, planes_param=False)
       chunks += c
     self.head_sizes = Tensor(np.array([chunk_size(c) for c in chunks], dtype=np.uint32), device=device).realize()
-    self.head_chunks = Tensor(assemble([p for c in chunks for p in c]), device=device).realize()
+    self.head_chunks = assemble_tensor([p for c in chunks for p in c], device)
     self.head_chunk_count = len(chunks)
 
     self._step = TinyJit(self._forward)
@@ -124,17 +127,21 @@ class DriverMonitoring:
     # 3. Final pointwise + global average pool -> float32[960]
     feat = dm_final_pool(s, ar, self.last_pw_off, self.last_gelu_off, self.tbl_off, self.pool_steps_off, self.pool_zero_off, x_off)
 
-    # 4. Float32 Head (continuous 3x512KB DMA stream, single-thread HVX + HMX)
+    # 4. Float32 Head (HMX linear layers + tinygrad-generated glue/activations)
     ws = dm_head_stream_start(feat, self.head_chunks, self.head_sizes, self.head_chunk_count)
-    h1, ws = dm_head_linear_stream(feat, ws, 960, 1280, bits=self.head_bits[0], act="gelu", arena=ar, curve_off=self.gelu_curve_off)
+    h1, ws = dm_head_linear_stream(feat, ws, 960, 1280, bits=self.head_bits[0])
+    h1 = hvx_rectify(h1, self.gelu_curve)
     emb, ws = dm_head_linear_stream(h1, ws, 1280, 512, bits=self.head_bits[1])
-    x = dm_concat_calib(emb, cam, ar, self.angles_off)
-    x, ws = dm_head_linear_stream(x, ws, 576, 832, bits=self.head_bits[2], act="relu")
-    x, ws = dm_head_linear_stream(x, ws, 832, 544, bits=self.head_bits[3], act="relu")
-    x = dm_pad_544_to_576(x)
-    x, ws = dm_head_linear_stream(x, ws, 576, 320, bits=self.head_bits[4], act="relu")
+    cal = (cam[5432:5444].bitcast(dtypes.float) - self.ang_mean) * self.ang_inv_std
+    x = Tensor.cat(emb, cal).pad(((0, 61),)).contiguous()
+    x, ws = dm_head_linear_stream(x, ws, 576, 832, bits=self.head_bits[2])
+    x = x.relu().contiguous()
+    x, ws = dm_head_linear_stream(x, ws, 832, 544, bits=self.head_bits[3])
+    x = x.relu().pad(((0, 32),)).contiguous()
+    x, ws = dm_head_linear_stream(x, ws, 576, 320, bits=self.head_bits[4])
+    x = x.relu().contiguous()
     logits, ws = dm_head_linear_stream(x, ws, 320, 64, bits=self.head_bits[5])
-    return dm_pack_output(logits, emb)
+    return Tensor.cat(logits[:41], emb).contiguous()
 
   def __call__(self, cam:Tensor, pixels:Tensor) -> Tensor:
     return self._step(cam, pixels)
