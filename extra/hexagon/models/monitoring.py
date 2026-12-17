@@ -3,7 +3,6 @@
 from __future__ import annotations
 import numpy as np
 from tinygrad import Tensor, TinyJit, dtypes
-from tinygrad.uop.ops import UOp
 from extra.hexagon.layout import (
   read_safetensors, fields, assemble_tensor, chunk_size, WeightArena,
   pack_pointwise, pack_depthwise, pack_gelu_channels, pack_matrix_f32,
@@ -44,22 +43,14 @@ DM_HEAD_LAYERS = [
 
 class DriverMonitoring:
   """Openpilot Driver Monitoring model on Hexagon v68 DSP via tinygrad."""
-  def __init__(self, weights_path:str, device:str="DSP", export:bool=False):
+  def __init__(self, weights_path:str, device:str="DSP"):
     ts, meta = read_safetensors(weights_path)
     if meta.get("format") != DM_FORMAT or meta.get("kind") != "monitoring":
       raise ValueError(f"{weights_path}: format {meta.get('format')} kind {meta.get('kind')}, expected format {DM_FORMAT} kind monitoring")
     self.meta, self.device = meta, device
     self.output_slices = {k: slice(*v) for k, v in meta["output_slices"].items()}
-    self._weight_data: dict[str, tuple[list | np.ndarray, object]] = {}
-    self._named_tensors: dict[str, Tensor] = {}
 
     def add_weight(name:str, data:list | np.ndarray, dt) -> Tensor:
-      if export:
-        nbytes = chunk_size(tuple(data)) if isinstance(data, list) else int(data.nbytes)
-        t = Tensor(UOp.new_buffer(device, nbytes // dt.itemsize, dt))
-        self._weight_data[name] = (data, dt)
-        self._named_tensors[name] = t
-        return t
       return assemble_tensor(data, device) if isinstance(data, list) else Tensor(data, device=device).realize()
 
     ar = WeightArena()
@@ -117,7 +108,7 @@ class DriverMonitoring:
     self.head_chunks = add_weight("head_chunks", [p for c in chunks for p in c], dtypes.uint8)
     self.head_chunk_count = len(chunks)
 
-    if not export: self._step = TinyJit(self._forward)
+    self._step = TinyJit(self._forward)
 
   def _forward(self, cam:Tensor, pixels:Tensor) -> Tensor:
     ar = self.arena

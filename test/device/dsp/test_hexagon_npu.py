@@ -198,23 +198,13 @@ class TestHexagonHardware(unittest.TestCase):
     rcs = [p.wait(timeout=30) for p in procs]
     self.assertEqual(rcs, [0, 0])
 
-  def test_export_and_load_monitoring_pkl(self):
+  def test_compile_and_load_monitoring_pkl(self):
     weights = Path("/data/openpilot/openpilot/selfdrive/npu/models/monitoring.safetensors")
     if not weights.is_file(): self.skipTest("monitoring.safetensors not present")
     import tempfile
-    from extra.hexagon.export import export_dsp_model, load_dsp_model
-    from extra.hexagon.models import DriverMonitoring
+    from examples.openpilot.compile_dsp import compile_dsp
     with tempfile.TemporaryDirectory() as td:
-      pkl = os.path.join(td, "monitoring_tinygrad.pkl")
-      export_dsp_model("monitoring", str(weights), pkl)
-      compiled = load_dsp_model(pkl)
-      struct.pack_into("<ii", compiled.inputs["cam"], 5424, 0, 1408)
-      y_pkl = compiled.run().copy()
-      dm = DriverMonitoring(str(weights))
-      cam_t = Tensor(compiled.inputs["cam"].copy(), device="DSP").realize()
-      pix_t = Tensor(compiled.inputs["pixels"].reshape(-1).copy(), device="DSP").realize()
-      y_ref = dm(cam_t, pix_t).numpy()
-      np.testing.assert_array_equal(y_pkl, y_ref)
+      compile_dsp("monitoring", str(weights), os.path.join(td, "monitoring_tinygrad.pkl"))  # checks the loaded pickle against the live jit
 
   def test_mixed_tinyjit_multi_hvx(self):
     from extra.hexagon import dsp_kernel

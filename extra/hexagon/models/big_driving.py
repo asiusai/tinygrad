@@ -4,8 +4,7 @@
 from __future__ import annotations
 import numpy as np
 from tinygrad import Tensor, TinyJit, dtypes
-from tinygrad.uop.ops import UOp
-from extra.hexagon.layout import read_safetensors, assemble_tensor, chunk_size
+from extra.hexagon.layout import read_safetensors, assemble_tensor
 from extra.hexagon.big_layout import BigLayout, BIG_FORMAT
 from extra.hexagon.ops import hvx_rectify
 from extra.hexagon.big_ops import (
@@ -26,22 +25,14 @@ class BigDriving:
     out = model(pixels_t, controls_t)   # pixels: uint8[393216], controls: float32[12] -> float32[2066]
     model.prepare_next()                # optional inter-frame KV cache precomputation (~5 ms -> saves ~3 ms on next frame)
   """
-  def __init__(self, weights_path:str, device:str="DSP", export:bool=False):
+  def __init__(self, weights_path:str, device:str="DSP"):
     ts, meta = read_safetensors(weights_path)
     if meta.get("format") != BIG_FORMAT or meta.get("kind") != "big":
       raise ValueError(f"{weights_path}: format {meta.get('format')} kind {meta.get('kind')}, expected format {BIG_FORMAT} kind big")
     self.meta, self.device = meta, device
     self.output_slices = {k: slice(*v) for k, v in meta["output_slices"].items()}
-    self._weight_data: dict[str, tuple[list | np.ndarray, object]] = {}
-    self._named_tensors: dict[str, Tensor] = {}
 
     def add_weight(name:str, data:list | np.ndarray, dt) -> Tensor:
-      if export:
-        nbytes = chunk_size(tuple(data)) if isinstance(data, list) else int(data.nbytes)
-        t = Tensor(UOp.new_buffer(device, nbytes // dt.itemsize, dt))
-        self._weight_data[name] = (data, dt)
-        self._named_tensors[name] = t
-        return t
       return assemble_tensor(data, device) if isinstance(data, list) else Tensor(data, device=device).realize()
 
     # Parameter blocks, DMA weight chunks and the chunk table in the order of the DSP program
@@ -72,18 +63,14 @@ class BigDriving:
     self.run_count = len(lay.run)
     params_parts, data_parts = lay.params, lay.chunks
 
-    # Upload model weights & chunk tables once as contiguous DSP Tensors (or bind placeholders when export=True)
+    # Upload model weights & chunk tables once as contiguous DSP Tensors
     self.params = add_weight("params", params_parts, dtypes.uint8)
     self.chunks = add_weight("chunks", data_parts, dtypes.uint8)
-    if not export: del params_parts, data_parts
+    del params_parts, data_parts
     self.table_run = add_weight("table_run", np.ascontiguousarray(table[:self.run_count].reshape(-1)), dtypes.uint32)
     self.table_prep = add_weight("table_prep", np.ascontiguousarray(table[self.run_count:].reshape(-1)), dtypes.uint32)
 
     # Persistent runtime state Tensor (BigState + 5-frame camera ring + 2x129 history + 8-layer KV cache)
-    if export:
-      self.state = Tensor(UOp.new_buffer(device, BIG_STATE_BYTES, dtypes.uint8))
-      self._named_tensors["state"] = self.state
-      return
     self.state = Tensor.empty(BIG_STATE_BYTES, dtype=dtypes.uint8, device=device).realize()
 
     self._reset_jit = TinyJit(self._reset_fn)
