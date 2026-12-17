@@ -3,6 +3,7 @@
 from __future__ import annotations
 import numpy as np
 from tinygrad import Tensor, TinyJit, dtypes
+from tinygrad.uop.ops import UOp
 from extra.hexagon.layout import (
   read_safetensors, fields, assemble_tensor, chunk_size, WeightArena,
   pack_pointwise, pack_depthwise, pack_gelu_channels, pack_matrix_f32,
@@ -40,16 +41,28 @@ DM_HEAD_LAYERS = [
 
 class DriverMonitoring:
   """Openpilot Driver Monitoring model on Hexagon v68 DSP via tinygrad."""
-  def __init__(self, weights_path:str, device:str="DSP"):
+  def __init__(self, weights_path:str, device:str="DSP", export:bool=False):
     ts, meta = read_safetensors(weights_path)
     self.meta, self.device = meta, device
     self.output_slices = {k: slice(*v) for k, v in meta["output_slices"].items()}
     slot = meta["slot"]
+    self._weight_data: dict[str, tuple[list | np.ndarray, object]] = {}
+    self._named_tensors: dict[str, Tensor] = {}
+
+    def add_weight(name:str, data:list | np.ndarray, dt) -> Tensor:
+      if export:
+        nbytes = chunk_size(tuple(data)) if isinstance(data, list) else int(data.nbytes)
+        t = Tensor(UOp.new_buffer(device, nbytes // dt.itemsize, dt))
+        self._weight_data[name] = (data, dt)
+        self._named_tensors[name] = t
+        return t
+      return assemble_tensor(data, device) if isinstance(data, list) else Tensor(data, device=device).realize()
+
     ar = WeightArena()
 
     # Shared LUT tables
     self.tbl_off = ar.add(ts["gelu_table"])
-    self.gelu_curve = Tensor(np.ascontiguousarray(ts["curves"][128:256], np.float32), device=device).realize()
+    self.gelu_curve = add_weight("gelu_curve", np.ascontiguousarray(ts["curves"][128:256], np.float32), dtypes.float)
 
     # Stem layers (a0..a4)
     self.a0_pw_off = ar.add(pack_pointwise(fields(ts, "a0")))
@@ -85,9 +98,9 @@ class DriverMonitoring:
     self.pool_steps_off = ar.add(np.ascontiguousarray(hi["0"], np.float32))
     self.pool_zero_off = ar.add(np.ascontiguousarray(hi["1"], np.float32))
     angles = np.ascontiguousarray(hi["2"], np.float32)
-    self.ang_mean = Tensor(angles[:3].copy(), device=device).realize()
-    self.ang_inv_std = Tensor(angles[3:6].copy(), device=device).realize()
-    self.arena = Tensor(ar.to_numpy(), device=device).realize()
+    self.ang_mean = add_weight("ang_mean", angles[:3].copy(), dtypes.float)
+    self.ang_inv_std = add_weight("ang_inv_std", angles[3:6].copy(), dtypes.float)
+    self.arena = add_weight("arena", ar.to_numpy(), dtypes.uint8)
 
     # Float32 head weights packed into one continuous DMA stream (3 x 512 KiB VTCM ring)
     chunks, self.head_bits = [], []
@@ -96,11 +109,11 @@ class DriverMonitoring:
       self.head_bits.append(16 if f["weight"].dtype == np.int16 else 8)
       c, _ = pack_matrix_f32(f, slot=slot, planes_param=False)
       chunks += c
-    self.head_sizes = Tensor(np.array([chunk_size(c) for c in chunks], dtype=np.uint32), device=device).realize()
-    self.head_chunks = assemble_tensor([p for c in chunks for p in c], device)
+    self.head_sizes = add_weight("head_sizes", np.array([chunk_size(c) for c in chunks], dtype=np.uint32), dtypes.uint32)
+    self.head_chunks = add_weight("head_chunks", [p for c in chunks for p in c], dtypes.uint8)
     self.head_chunk_count = len(chunks)
 
-    self._step = TinyJit(self._forward)
+    if not export: self._step = TinyJit(self._forward)
 
   def _forward(self, cam:Tensor, pixels:Tensor) -> Tensor:
     ar = self.arena

@@ -4,8 +4,9 @@
 from __future__ import annotations
 import numpy as np
 from tinygrad import Tensor, TinyJit, dtypes
+from tinygrad.uop.ops import UOp
 from extra.hexagon.layout import (
-  read_safetensors, fields, assemble_tensor,
+  read_safetensors, fields, assemble_tensor, chunk_size,
   pack_big_pieces, pack_big_depthwise, pack_narrow_f32, pack_matrix_f32,
 )
 from extra.hexagon.ops import hvx_rectify
@@ -27,11 +28,22 @@ class BigDriving:
     out = model(pixels_t, controls_t)   # pixels: uint8[393216], controls: float32[12] -> float32[2066]
     model.prepare_next()                # optional inter-frame KV cache precomputation (~5 ms -> saves ~3 ms on next frame)
   """
-  def __init__(self, weights_path:str, device:str="DSP"):
+  def __init__(self, weights_path:str, device:str="DSP", export:bool=False):
     ts, meta = read_safetensors(weights_path)
     self.meta, self.device = meta, device
     self.output_slices = {k: slice(*v) for k, v in meta["output_slices"].items()}
     slot = meta["slot"]
+    self._weight_data: dict[str, tuple[list | np.ndarray, object]] = {}
+    self._named_tensors: dict[str, Tensor] = {}
+
+    def add_weight(name:str, data:list | np.ndarray, dt) -> Tensor:
+      if export:
+        nbytes = chunk_size(tuple(data)) if isinstance(data, list) else int(data.nbytes)
+        t = Tensor(UOp.new_buffer(device, nbytes // dt.itemsize, dt))
+        self._weight_data[name] = (data, dt)
+        self._named_tensors[name] = t
+        return t
+      return assemble_tensor(data, device) if isinstance(data, list) else Tensor(data, device=device).realize()
 
     # Pack backbone/temporal parameters & continuous DMA weight chunks
     params_parts, data_parts = [], []
@@ -57,33 +69,37 @@ class BigDriving:
     # Unpack float32 policy head norm/scale parameters into native tinygrad Tensors
     on = np.ascontiguousarray(ts["output_networks"], np.float32)
     cur = 0
-    def take_f32(n:int) -> Tensor:
+    def take_f32(name:str, n:int) -> Tensor:
       nonlocal cur
-      t = Tensor(on[cur:cur + n].copy(), device=device).realize()
+      t = add_weight(name, on[cur:cur + n].copy(), dtypes.float)
       cur += n
       return t
     self.mlp_norm_w, self.mlp_norm_b, self.mlp_scale = [], [], []
     self.out_scales: dict[str, Tensor] = {}
     for i, out_scale in enumerate([None, None, ("pose", 32), ("plan", 992), ("lead", 160), None, None, ("action", 32)]):
-      self.mlp_norm_w.append(take_f32(512))
-      self.mlp_norm_b.append(take_f32(512))
-      self.mlp_scale.append(take_f32(1024))
-      if out_scale is not None: self.out_scales[out_scale[0]] = take_f32(out_scale[1])
+      self.mlp_norm_w.append(take_f32(f"mlp_norm_w.{i}", 512))
+      self.mlp_norm_b.append(take_f32(f"mlp_norm_b.{i}", 512))
+      self.mlp_scale.append(take_f32(f"mlp_scale.{i}", 1024))
+      if out_scale is not None: self.out_scales[out_scale[0]] = take_f32(f"out_scale.{out_scale[0]}", out_scale[1])
     assert cur == len(on)
-    self.gelu_curve = Tensor(np.ascontiguousarray(ts["curves.0"], np.float32), device=device).realize()
+    self.gelu_curve = add_weight("gelu_curve", np.ascontiguousarray(ts["curves.0"], np.float32), dtypes.float)
 
     table = np.ascontiguousarray(ts["table"], dtype=np.uint32)
     self.prep_count = int(meta["second"])
     self.run_count = int(len(table) - self.prep_count)
 
-    # Upload model weights & chunk tables once as contiguous DSP Tensors (zero-copy assemble directly into DMA-BUF)
-    self.params = assemble_tensor(params_parts, device)
-    self.chunks = assemble_tensor(data_parts, device)
-    del params_parts, data_parts
-    self.table_run = Tensor(np.ascontiguousarray(table[:self.run_count].reshape(-1)), device=device).realize()
-    self.table_prep = Tensor(np.ascontiguousarray(table[self.run_count:].reshape(-1)), device=device).realize()
+    # Upload model weights & chunk tables once as contiguous DSP Tensors (or bind placeholders when export=True)
+    self.params = add_weight("params", params_parts, dtypes.uint8)
+    self.chunks = add_weight("chunks", data_parts, dtypes.uint8)
+    if not export: del params_parts, data_parts
+    self.table_run = add_weight("table_run", np.ascontiguousarray(table[:self.run_count].reshape(-1)), dtypes.uint32)
+    self.table_prep = add_weight("table_prep", np.ascontiguousarray(table[self.run_count:].reshape(-1)), dtypes.uint32)
 
     # Persistent runtime state Tensor (BigState + 5-frame camera ring + 2x129 history + 8-layer KV cache)
+    if export:
+      self.state = Tensor(UOp.new_buffer(device, BIG_STATE_BYTES, dtypes.uint8))
+      self._named_tensors["state"] = self.state
+      return
     self.state = Tensor.empty(BIG_STATE_BYTES, dtype=dtypes.uint8, device=device).realize()
 
     self._reset_jit = TinyJit(self._reset_fn)

@@ -10,6 +10,9 @@ DTYPES = {"I8": np.int8, "U8": np.uint8, "I16": np.int16, "U16": np.uint16, "I32
 def read_safetensors(path:str) -> tuple[dict[str, np.ndarray], dict]:
   """Read a safetensors file into (tensors, json_metadata) using zero-copy mmap views."""
   with open(path, "rb") as f:
+    if f.read(41) == b"version https://git-lfs.github.com/spec/v":
+      raise ValueError(f"{path} is a Git LFS pointer; pull LFS weights first")
+    f.seek(0)
     data = mmap.mmap(f.fileno(), 0, prot=mmap.PROT_READ)
   size = int.from_bytes(data[:8], "little")
   header = json.loads(data[8:8 + size])

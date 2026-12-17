@@ -353,6 +353,7 @@ class DSPDevice(Compiled):
   renderers = [DSPRenderer]
   timestamp_divider = 1.0  # HAP_perf_get_time_us() returns microseconds
   _active_pid: int | None = None
+  _precompiled_runtime: tuple[str, bytes] | None = None
 
   def __init__(self, device:str=""):
     if getenv("MOCKDSP"):
@@ -395,8 +396,12 @@ class DSPDevice(Compiled):
       self._listener = threading.Thread(target=self._listen, daemon=True)
       self._listener.start()
 
-      # Compile (or fetch from diskcache) and load resident dsp_runtime.so
-      rt_so = DSPCompiler(arch="v68").compile_runtime(DSP_RUNTIME_C)
+      # Load precompiled resident dsp_runtime.so (if bundled with matching source hash), else compile/fetch from diskcache
+      rt_hash = hashlib.sha256(DSP_RUNTIME_C.encode()).hexdigest()
+      if DSPDevice._precompiled_runtime is not None and DSPDevice._precompiled_runtime[0] == rt_hash:
+        rt_so = DSPDevice._precompiled_runtime[1]
+      else:
+        rt_so = DSPCompiler(arch="v68").compile_runtime(DSP_RUNTIME_C)
       self._images["tg_dsp_runtime.so"] = rt_so
       uri = b"file:///tg_dsp_runtime.so?tg_dsp_invoke&_modver=1.0&_dom=cdsp\0"
       res, err = bytearray(8), bytearray(255)
