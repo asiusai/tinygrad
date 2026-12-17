@@ -14,6 +14,9 @@ from extra.hexagon.dm_ops import (
   dm_final_pool, dm_head_stream_start, dm_head_linear_stream,
 )
 
+DM_FORMAT = "2"
+DM_SLOT = 512 << 10  # one memory slot of the weight stream of the output networks
+
 # Inverted-bottleneck backbone architecture: (name, start_k, wide_tiles, mid_k, stride, out_tiles, residual)
 DM_BLOCKS = [
   ("s2.b0", 5,  6, 5, 2, 3, False),
@@ -43,9 +46,10 @@ class DriverMonitoring:
   """Openpilot Driver Monitoring model on Hexagon v68 DSP via tinygrad."""
   def __init__(self, weights_path:str, device:str="DSP", export:bool=False):
     ts, meta = read_safetensors(weights_path)
+    if meta.get("format") != DM_FORMAT or meta.get("kind") != "monitoring":
+      raise ValueError(f"{weights_path}: format {meta.get('format')} kind {meta.get('kind')}, expected format {DM_FORMAT} kind monitoring")
     self.meta, self.device = meta, device
     self.output_slices = {k: slice(*v) for k, v in meta["output_slices"].items()}
-    slot = meta["slot"]
     self._weight_data: dict[str, tuple[list | np.ndarray, object]] = {}
     self._named_tensors: dict[str, Tensor] = {}
 
@@ -107,7 +111,7 @@ class DriverMonitoring:
     for name in DM_HEAD_LAYERS:
       f = fields(ts, name)
       self.head_bits.append(16 if f["weight"].dtype == np.int16 else 8)
-      c, _ = pack_matrix_f32(f, slot=slot, planes_param=False)
+      c, _ = pack_matrix_f32(f, slot=DM_SLOT, planes_param=False)
       chunks += c
     self.head_sizes = add_weight("head_sizes", np.array([chunk_size(c) for c in chunks], dtype=np.uint32), dtypes.uint32)
     self.head_chunks = add_weight("head_chunks", [p for c in chunks for p in c], dtypes.uint8)

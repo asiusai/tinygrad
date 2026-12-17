@@ -1,14 +1,12 @@
 # Openpilot Big Driving ("Impala") model written in tinygrad using Hexagon v68 HMX/HVX custom kernels + pure tinygrad policy heads.
 # ConvNeXt-XL vision backbone (3, 3, 27, 3) + dual 4-layer causal Temporal Transformers + float32 Policy Heads.
-# Loads directly from big.safetensors into 1 params Tensor + 1 weight chunks Tensor + 1 persistent state Tensor.
+# Loads the quantized layers of big.safetensors. big_layout.py packs them into 1 params Tensor + 1 weight chunks Tensor + 1 state Tensor.
 from __future__ import annotations
 import numpy as np
 from tinygrad import Tensor, TinyJit, dtypes
 from tinygrad.uop.ops import UOp
-from extra.hexagon.layout import (
-  read_safetensors, fields, assemble_tensor, chunk_size,
-  pack_big_pieces, pack_big_depthwise, pack_narrow_f32, pack_matrix_f32,
-)
+from extra.hexagon.layout import read_safetensors, assemble_tensor, chunk_size
+from extra.hexagon.big_layout import BigLayout, BIG_FORMAT
 from extra.hexagon.ops import hvx_rectify
 from extra.hexagon.big_ops import (
   BIG_STATE_BYTES,
@@ -30,9 +28,10 @@ class BigDriving:
   """
   def __init__(self, weights_path:str, device:str="DSP", export:bool=False):
     ts, meta = read_safetensors(weights_path)
+    if meta.get("format") != BIG_FORMAT or meta.get("kind") != "big":
+      raise ValueError(f"{weights_path}: format {meta.get('format')} kind {meta.get('kind')}, expected format {BIG_FORMAT} kind big")
     self.meta, self.device = meta, device
     self.output_slices = {k: slice(*v) for k, v in meta["output_slices"].items()}
-    slot = meta["slot"]
     self._weight_data: dict[str, tuple[list | np.ndarray, object]] = {}
     self._named_tensors: dict[str, Tensor] = {}
 
@@ -45,29 +44,13 @@ class BigDriving:
         return t
       return assemble_tensor(data, device) if isinstance(data, list) else Tensor(data, device=device).realize()
 
-    # Pack backbone/temporal parameters & continuous DMA weight chunks
-    params_parts, data_parts = [], []
-    poff: dict[str, int] = {}
-    off = 0
-    for op, name in meta["program"]:
-      if op in ("param", "depthwise"):
-        poff[name] = off
-        b = ts[name].tobytes() if op == "param" else pack_big_depthwise(fields(ts, name))
-        pad = (-len(b)) % 128
-        params_parts.append(b + bytes(pad))
-        off += len(b) + pad
-      elif op == "pieces":
-        data_parts += [p for c in pack_big_pieces(fields(ts, name)) for p in c]
-      elif op == "narrow":
-        data_parts += [p for c in pack_narrow_f32(fields(ts, name), slot) for p in c]
-      elif op == "matrix":
-        data_parts += [p for c in pack_matrix_f32(fields(ts, name), slot, planes_param=False)[0] for p in c]
-
-    self.poff = poff
-    self.off_policy_off, self.on_policy_off, self.floats_off = meta["offsets"]
+    # Parameter blocks, DMA weight chunks and the chunk table in the order of the DSP program
+    lay = BigLayout(ts)
+    self.poff = lay.poff
+    self.off_policy_off, self.on_policy_off, self.floats_off = lay.offsets
 
     # Unpack float32 policy head norm/scale parameters into native tinygrad Tensors
-    on = np.ascontiguousarray(ts["output_networks"], np.float32)
+    on = lay.output_networks
     cur = 0
     def take_f32(name:str, n:int) -> Tensor:
       nonlocal cur
@@ -82,11 +65,12 @@ class BigDriving:
       self.mlp_scale.append(take_f32(f"mlp_scale.{i}", 1024))
       if out_scale is not None: self.out_scales[out_scale[0]] = take_f32(f"out_scale.{out_scale[0]}", out_scale[1])
     assert cur == len(on)
-    self.gelu_curve = add_weight("gelu_curve", np.ascontiguousarray(ts["curves.0"], np.float32), dtypes.float)
+    self.gelu_curve = add_weight("gelu_curve", lay.gelu_curve, dtypes.float)
 
-    table = np.ascontiguousarray(ts["table"], dtype=np.uint32)
-    self.prep_count = int(meta["second"])
-    self.run_count = int(len(table) - self.prep_count)
+    table = lay.table
+    self.prep_count = len(lay.prep)
+    self.run_count = len(lay.run)
+    params_parts, data_parts = lay.params, lay.chunks
 
     # Upload model weights & chunk tables once as contiguous DSP Tensors (or bind placeholders when export=True)
     self.params = add_weight("params", params_parts, dtypes.uint8)
