@@ -73,15 +73,9 @@ def _find_tool(env_name:str, candidates:tuple[str, ...]) -> str|None:
   return None
 
 def _find_shell() -> pathlib.Path:
-  candidates = [
-    *([] if not (s:=getenv("DSP_SHELL", "")) else [s]),
-    "/data/openpilot/openpilot/selfdrive/npu/models/fastrpc_shell_unsigned_3",
-    "/usr/share/vamos/fastrpc_shell_unsigned_3",
-    "/usr/lib/vamos/fastrpc_shell_unsigned_3",
-    "/lib/firmware/fastrpc_shell_unsigned_3",
-    "/dsp/cdsp/fastrpc_shell_unsigned_3",
-    "/dsp/cdsp/fastrpc_shell_3",
-  ]
+  # DSP_SHELL, then the board's DSP files in the linux-msm/hexagon-dsp-binaries layout: /usr/share/qcom/<soc>/<vendor>/<board>/dsp/cdsp
+  board = sorted(map(str, pathlib.Path("/usr/share/qcom").glob("*/*/*/dsp/cdsp/fastrpc_shell_unsigned_3")))
+  candidates = [*([s] if (s:=getenv("DSP_SHELL", "")) else []), *board, "/dsp/cdsp/fastrpc_shell_unsigned_3"]
   for p in candidates:
     if (path:=pathlib.Path(p)).is_file(): return path
   raise RuntimeError(f"fastrpc_shell_unsigned_3 not found (set DSP_SHELL); checked {candidates}")
