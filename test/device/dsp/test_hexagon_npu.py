@@ -3,7 +3,7 @@
 import os, struct, subprocess, sys, unittest
 import numpy as np
 from pathlib import Path
-from tinygrad import Tensor, TinyJit, dtypes
+from tinygrad import Tensor, TinyJit, Context, dtypes
 from tinygrad.uop.ops import UOp, KernelInfo
 from tinygrad.runtime.ops_dsp import DSPCompiler, _extract_entry_symbol
 from tinygrad.runtime.support.dsp_elf import link_hexagon_so, EM_HEXAGON
@@ -204,7 +204,7 @@ class TestHexagonHardware(unittest.TestCase):
     import tempfile
     from examples.openpilot.compile_dsp import compile_dsp
     with tempfile.TemporaryDirectory() as td:
-      compile_dsp("monitoring", str(weights), os.path.join(td, "monitoring_tinygrad.pkl"))  # checks the loaded pickle against the live jit
+      with Context(DEV="DSP"): compile_dsp("monitoring", str(weights), os.path.join(td, "monitoring_tinygrad.pkl"))  # checks the loaded jits
 
   def test_mixed_tinyjit_multi_hvx(self):
     from extra.hexagon import dsp_kernel
