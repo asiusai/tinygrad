@@ -186,35 +186,49 @@ static inline void hmx_f32_run_chunk(const V *engine, uint8_t *tiles, const uint
 }
 
 /* Standalone HMX float32 matmul: out[rows, outputs] = in[rows, inputs] @ W^T + bias.
-   Streams packed weight chunks from DDR into 3 x 512 KiB VTCM slots via non-coherent 1<<29 user DMA. */
+   Streams packed weight chunks from DDR into 3 x 512 KiB VTCM slots via non-coherent 1<<29 user DMA.
+   Supports arbitrary rows >= 1: batches up to 64 rows share a single weight DMA pass when kt <= 48. */
 static void hmx_linear_f32_run(DspCtx *ctx, const float *in, float *out, const uint8_t *w_base, const uint32_t *w_sizes,
                                int n_chunks, int rows, int inputs, int outputs, int planes) {
   enum { SLOT = 512 << 10, SLOTS = 3 };
   uint8_t *const vtcm = ctx->vtcm;
-  V *const engine = (V *)(vtcm + (12288 + 1024) * 128);
-  DspDmaDesc dm[SLOTS + 1] __attribute__((aligned(64)));
-  DspDmaDesc *tail = 0;
-  int queued = 0, used = 0, byte_off = 0;
-  #define Q_NEXT() do { \
-    if (queued < n_chunks) { \
-      int qi = queued++; volatile DspDmaDesc *d = &dm[qi % (SLOTS + 1)]; \
-      if (qi == 0) dma_start(d, w_base + byte_off, vtcm + (qi % SLOTS) * SLOT, w_sizes[qi]); \
-      else dma_chain(tail, d, w_base + byte_off, vtcm + (qi % SLOTS) * SLOT, w_sizes[qi]); \
-      byte_off += w_sizes[qi]; tail = (DspDmaDesc *)d; \
-    } \
-  } while (0)
-  for (int i = 0; i < SLOTS; i++) Q_NEXT();
   const int kt = inputs / 32, nt = outputs / 32, per_chunk = SLOT / (kt * 1024 * planes + 1024);
-  V step[34];
-  hmx_f32_quant_rows(in, engine, step, rows, inputs);
-  uint8_t *const tiles = (uint8_t *)(engine + 640);
-  for (int first = 0; first < nt; first += per_chunk) {
-    const int count = nt - first < per_chunk ? nt - first : per_chunk;
-    dma_wait(&dm[used % (SLOTS + 1)]);
-    hmx_f32_run_chunk(engine, tiles, vtcm + (used % SLOTS) * SLOT, step, out, first, count, rows, kt, outputs, planes);
-    used++; Q_NEXT();
+  /* VTCM above 3 x 512 KiB = 1536 KiB has 512 KiB free: holds up to 2 x 32-row engine blocks (<= 192 KiB) + 12 KiB tiles */
+  const int max_batch = (kt <= 48) ? 64 : 32;
+  V *const engine = (V *)(vtcm + 12288 * 128);
+  for (int batch0 = 0; batch0 < rows; batch0 += max_batch) {
+    const int brows = rows - batch0 < max_batch ? rows - batch0 : max_batch;
+    const int nblk = (brows + 31) / 32;
+    V step[68];
+    for (int b = 0; b < nblk; b++) {
+      int rlen = brows - b * 32 < 32 ? brows - b * 32 : 32;
+      hmx_f32_quant_rows(in + (batch0 + b * 32) * inputs, engine + b * kt * 16, step + b * 32, rlen, inputs);
+    }
+    uint8_t *const tiles = (uint8_t *)(engine + nblk * kt * 16);
+    DspDmaDesc dm[SLOTS + 1] __attribute__((aligned(64)));
+    DspDmaDesc *tail = 0;
+    int queued = 0, used = 0, byte_off = 0;
+    #define Q_NEXT() do { \
+      if (queued < n_chunks) { \
+        int qi = queued++; volatile DspDmaDesc *d = &dm[qi % (SLOTS + 1)]; \
+        if (qi == 0) dma_start(d, w_base + byte_off, vtcm + (qi % SLOTS) * SLOT, w_sizes[qi]); \
+        else dma_chain(tail, d, w_base + byte_off, vtcm + (qi % SLOTS) * SLOT, w_sizes[qi]); \
+        byte_off += w_sizes[qi]; tail = (DspDmaDesc *)d; \
+      } \
+    } while (0)
+    for (int i = 0; i < SLOTS; i++) Q_NEXT();
+    for (int first = 0; first < nt; first += per_chunk) {
+      const int count = nt - first < per_chunk ? nt - first : per_chunk;
+      dma_wait(&dm[used % (SLOTS + 1)]);
+      const uint8_t *w_slot = vtcm + (used % SLOTS) * SLOT;
+      for (int b = 0; b < nblk; b++) {
+        int rlen = brows - b * 32 < 32 ? brows - b * 32 : 32;
+        hmx_f32_run_chunk(engine + b * kt * 16, tiles, w_slot, step + b * 32, out + (batch0 + b * 32) * outputs, first, count, rlen, kt, outputs, planes);
+      }
+      used++; Q_NEXT();
+    }
+    while (used < queued) { dma_wait(&dm[used % (SLOTS + 1)]); used++; }
+    #undef Q_NEXT
   }
-  while (used < queued) { dma_wait(&dm[used % (SLOTS + 1)]); used++; }
-  #undef Q_NEXT
 }
 """

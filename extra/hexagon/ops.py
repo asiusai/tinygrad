@@ -7,7 +7,7 @@ from tinygrad.dtype import AddrSpace
 from tinygrad.uop.ops import UOp, KernelInfo
 from tinygrad.runtime.ops_dsp import DSPNative
 from extra.hexagon.primitives import HVX_FLOAT_C, HMX_F32_C
-from extra.hexagon.layout import pack_linear_f32
+from extra.hexagon.layout import pack_linear_f32, pack_matrix_f32, chunk_size, assemble
 
 def dsp_kernel(name:str, body:str, toplevel:str="", multi_hvx:bool=False):
   """Create a Tensor.custom_kernel fxn for Hexagon v68.
@@ -24,7 +24,7 @@ def dsp_kernel(name:str, body:str, toplevel:str="", multi_hvx:bool=False):
 def hmx_linear(x:Tensor, w_chunks:Tensor, w_sizes:Tensor, rows:int, inputs:int, outputs:int, bits:int=16) -> Tensor:
   """HMX float32 linear layer: out[rows, outputs] = x[rows, inputs] @ W^T + bias.
   Uses 16-bit (3-store) or 8-bit (2-store) HMX matmul with non-coherent 1<<29 user DMA into VTCM."""
-  assert inputs % 64 == 0 and outputs % 32 == 0 and 1 <= rows <= 32
+  assert inputs % 64 == 0 and outputs % 32 == 0 and rows >= 1
   planes = 2 if bits == 16 else 1
   n_chunks = int(w_sizes.shape[0])
   out = Tensor.empty(rows, outputs, dtype=dtypes.float, device=x.device) if x.ndim == 2 else Tensor.empty(outputs, dtype=dtypes.float, device=x.device)
@@ -37,12 +37,37 @@ def hmx_linear(x:Tensor, w_chunks:Tensor, w_sizes:Tensor, rows:int, inputs:int, 
 
 class HMXLinear:
   """Drop-in tinygrad module wrapping a float32 weight matrix + bias for Hexagon HMX execution."""
-  def __init__(self, weight:np.ndarray, bias:np.ndarray|None=None, bits:int=16, device:str="DSP"):
-    self.out_features, self.in_features = weight.shape
-    blob, sizes, self.pad_in, self.pad_out = pack_linear_f32(weight, bias, bits=bits)
-    self.bits = bits
-    self.w_chunks = Tensor(blob, device=device).realize()
-    self.w_sizes = Tensor(sizes, device=device).realize()
+  def __init__(self, weight:np.ndarray|None=None, bias:np.ndarray|None=None, bits:int=16, device:str="DSP"):
+    if weight is not None:
+      self.out_features, self.in_features = weight.shape
+      blob, sizes, self.pad_in, self.pad_out = pack_linear_f32(weight, bias, bits=bits)
+      self.bits = bits
+      self.w_chunks = Tensor(blob, device=device).realize()
+      self.w_sizes = Tensor(sizes, device=device).realize()
+
+  @classmethod
+  def from_quant(cls, q:np.ndarray, step:np.ndarray, bias:np.ndarray|None=None, device:str="DSP", slot:int=512 << 10) -> "HMXLinear":
+    obj = cls(None)
+    out_f, in_f = q.shape
+    pad_in, pad_out = (-in_f) % 64, (-out_f) % 32
+    qp = np.pad(q, ((0, pad_out), (0, pad_in))) if (pad_in or pad_out) else q
+    sp = np.pad(np.asarray(step, np.float32), (0, pad_out), constant_values=np.float32(1e-12 / 32639)) if pad_out else np.asarray(step, np.float32)
+    bp = np.zeros(out_f + pad_out, np.float32) if bias is None else np.pad(np.asarray(bias, np.float32), (0, pad_out))
+    chunks, _ = pack_matrix_f32({"weight": qp, "step": sp, "bias": bp}, slot=slot, planes_param=False)
+    obj.out_features, obj.in_features = out_f, in_f
+    obj.pad_in, obj.pad_out = in_f + pad_in, out_f + pad_out
+    obj.bits = 16 if q.dtype == np.int16 else 8
+    obj.w_chunks = Tensor(assemble([p for c in chunks for p in c]), device=device).realize()
+    obj.w_sizes = Tensor(np.array([chunk_size(c) for c in chunks], dtype=np.uint32), device=device).realize()
+    return obj
+
+  @classmethod
+  def from_packed(cls, out_f:int, in_f:int, pad_in:int, pad_out:int, bits:int, w_chunks:Tensor, w_sizes:Tensor) -> "HMXLinear":
+    obj = cls(None)
+    obj.out_features, obj.in_features = out_f, in_f
+    obj.pad_in, obj.pad_out, obj.bits = pad_in, pad_out, bits
+    obj.w_chunks, obj.w_sizes = w_chunks, w_sizes
+    return obj
 
   def __call__(self, x:Tensor) -> Tensor:
     orig_ndim = x.ndim
