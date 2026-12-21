@@ -22,6 +22,8 @@ def compile_dsp(kind:str, weights:str, output:str) -> None:
   device = Device.DEFAULT
   model = BigDriving(weights, device) if kind == "big" else DriverMonitoring(weights, device)
   input_shapes, output_shapes = SPECS[kind]
+  out_size = max(v[1] for v in model.meta["output_slices"].values())
+  output_shapes = {"outputs": ((out_size,), "float32")}
 
   @TinyJit
   def run(output_buffers, **inputs):

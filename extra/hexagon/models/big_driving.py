@@ -39,6 +39,7 @@ class BigDriving:
     lay = BigLayout(ts)
     self.poff = lay.poff
     self.off_policy_off, self.on_policy_off, self.floats_off = lay.offsets
+    self.has_off_action = lay.has_off_action
 
     # Unpack float32 policy head norm/scale parameters into native tinygrad Tensors
     on = lay.output_networks
@@ -50,7 +51,9 @@ class BigDriving:
       return t
     self.mlp_norm_w, self.mlp_norm_b, self.mlp_scale = [], [], []
     self.out_scales: dict[str, Tensor] = {}
-    for i, out_scale in enumerate([None, None, ("pose", 32), ("plan", 992), ("lead", 160), None, None, ("action", 32)]):
+    head_scales = [None, None, ("pose", 32), ("plan", 992), ("lead", 160), None, None, ("action", 32)]
+    if self.has_off_action: head_scales.append(("off_policy_action", 32))
+    for i, out_scale in enumerate(head_scales):
       self.mlp_norm_w.append(take_f32(f"mlp_norm_w.{i}", 512))
       self.mlp_norm_b.append(take_f32(f"mlp_norm_b.{i}", 512))
       self.mlp_scale.append(take_f32(f"mlp_scale.{i}", 1024))
@@ -133,7 +136,7 @@ class BigDriving:
     desire_st, s = big_head_linear(h, s, 512, 32, bits=16)
     h, s = self._head_mlp(on, s, 7)
     action, s = big_head_linear(h, s, 512, 32, bits=16)
-    return Tensor.cat(
+    parts = [
       lanes_etc[:887],
       (pose * self.out_scales["pose"])[:12],
       lanes_etc[887:905],
@@ -142,7 +145,12 @@ class BigDriving:
       lead_prob[:3],
       desire_st[:8],
       (action * self.out_scales["action"])[:4],
-    ).contiguous()
+    ]
+    if self.has_off_action:
+      h, s = self._head_mlp(off, s, 8)
+      off_action, s = big_head_linear(h, s, 512, 32, bits=16)
+      parts.append((off_action * self.out_scales["off_policy_action"])[:4])
+    return Tensor.cat(*parts).contiguous()
 
   def reset(self) -> None:
     """Reset frame history, desire state, and KV cache for a new drive."""

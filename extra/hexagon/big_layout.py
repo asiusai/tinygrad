@@ -24,6 +24,7 @@ HEADS = [
   (_OFF + "head_mlp.desire_state", (_OFF + "final_layer.desire_state",), None),
   (_ON + "head_mlp.action", (_ON + "final_layer.action",), _ON + "scale_layer.action"),
 ]
+OFF_ACTION_HEAD = (_OFF + "head_mlp.action", (_OFF + "final_layer.action",), _OFF + "scale_layer.action")
 
 def lut_vector(values) -> np.ndarray:
   """64 halfwords in vlut16 order: entry e is in word (e & 15) + 16 * (e >> 4 & 1), half e >> 5."""
@@ -180,8 +181,10 @@ class BigLayout:
       for k in ENCODERS: self.param(t + k, ts[f"{t}{k}.net.0.weight"].T, ts[f"{t}{k}.net.0.bias"], ts[f"{t}{k}.net.2.weight"].T)
 
     # output networks: their floating-point parameters are one block, their weights come after all other weights
+    self.has_off_action = _OFF + "final_layer.action.weight" in ts
+    heads = HEADS + ([OFF_ACTION_HEAD] if self.has_off_action else [])
     floats, later = [], []
-    for net, finals, scale in HEADS:
+    for net, finals, scale in heads:
       floats += [pad32(ts[net + ".norm.weight"]), pad32(ts[net + ".norm.bias"]), pad32(ts[net + ".c_proj.input_scale"])]
       later += [pack_narrow_f32(fields(ts, f"{net}.{k}"), BIG_SLOT) for k in ("c_fc", "c_proj")]
       if finals: later.append(pack_matrix_f32(self._finals(finals), BIG_SLOT, planes_param=False)[0])
