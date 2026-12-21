@@ -34,7 +34,6 @@ def compile_dsp(kind:str, weights:str, output:str) -> None:
   jits = {"run": run}
   if kind in ("big", "kmodel"):
     jits["reset"] = TinyJit(lambda: model._reset_fn().realize())
-  if kind == "big":
     jits["prepare_next"] = TinyJit(lambda: model._prepare_next_fn().realize())
 
   inputs, outputs = buffers(input_shapes, device), buffers(output_shapes, device)

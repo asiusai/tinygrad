@@ -1,30 +1,50 @@
-# Hexagon v68 custom 2xHVX + HMX kernels for k-model policy (ALL multi_hvx=True, zero mode switches):
-# - KM_COMMON_C: register-resident HVX reductions, fast exp/sin/cos, 5-stage HVX vshuff K-packer, 3-op HVX V-packer
-# - KM_LIN_C:    DMA-overlapped 2xHVX + HMX float32 linear with fused activation/residual/scale epilogue & on-the-fly pad
-# - KM_ATTN_C:   3-buffer pipelined 2xHVX + HMX streaming KV attention (TS with exact masked-slot skip, PDH 33-token)
-# - KM_MAP_C:    100% VTCM 2xHVX + 16-bit HMX NHWC map_encoder (conv0..3 + GroupNorm + SiLU LUT + AvgPool4)
-# - KM_GLUE_C:   2xHVX LayerNorm, RMSNorm, SE+GeLU, token builder, PDH sinusoidal embed, SwiGLU, output pack + state advance
+# Hexagon v68 ultra-fast fused 2xHVX + HMX kernels for k-model (ONLY 3 kernels per frame + 1 prepare_next kernel!):
+# - KM_COMMON_C: register-resident HVX math, Cody-Waite sin/cos, fast 8-bit HMX unpacker (km_unpack_row8), quantizer
+# - KM_MAP_C:    100% VTCM 2xHVX + 8-bit HMX NHWC map_encoder (~1.1 ms fresh, ~0.02 ms cached/zero)
+# - KM_POLICY_C: single fused streaming kernel (km_policy_run) + inter-frame tok_k precompute (km_prepare_next_run):
+#                * 8x128 KiB VTCM weight DMA prefetch ring (vtcm + 0..1024 KiB, overlapped with norms & attention!)
+#                * 8-bit HMX weights on all bulk layers (TS, PDH, embeddings) + 16-bit on sensitive heads
+#                * 8-bit K/V streaming cache + 3-buffer pipelined 2xHVX+HMX attention in vtcm + 1024..2002 KiB
+#                * Transactional prepare_next() fast path: 32-token tok_live ONLY on 99.5%+ frames, bit-exact 64-token fallback!
 from __future__ import annotations
 from tinygrad import Tensor, dtypes
 from extra.hexagon.ops import dsp_kernel
 from extra.hexagon.primitives import HMX_F32_C
 
 # Persistent state layout (in float32 elements, all 128-byte aligned):
-#   header:    32 f32 (hdr[0]=slot 0..7, hdr[1]=fq_head 0..31, hdr[2]=last_map_valid)
-#   desire_q:  1088 f32 (132*8 padded)
+#   hdr:       32 f32 (0:slot, 1:fq_head, 2:map_valid, 3:prep_valid, 4:prep_slot, 5:prep_fq_head)
+#   desire_q:  1088 f32
 #   feat_q:    32 * 32 * 512 = 524288 f32
 #   mn_q:      32 * 128 = 4096 f32
-#   k_w:       4 * 8 * 8 * 1024 = 262144 f32 (4096B/slot)
-#   k_wd:      4 * 8 * 8 * 256  = 65536 f32  (1024B/slot)
-#   v_w:       4 * 8 * 8 * 1024 = 262144 f32 (4096B/slot: t0_hi, t0_lo, t1_hi, t1_lo)
-#   v_meta:    4 * 8 * 8 * 160  = 40960 f32  (sum_hi[64], sum_lo[64], sv, pad[31])
-#   pdh_k_w:   4 * 9 * 1024     = 36864 f32  (slots 0..7 + live slot 8)
-#   pdh_k_wd:  4 * 9 * 256      = 9216 f32
-#   pdh_v_w:   4 * 9 * 1024     = 36864 f32
-#   pdh_v_m:   4 * 9 * 160      = 5760 f32
-#   last_map:  65536 f32 (bit-exact nav_map cache)
+#   k_w (i8):  4 * 8 * 8 * 512 = 131072 f32 (2048B/slot)
+#   k_wd:      4 * 8 * 8 * 256 = 65536 f32  (1024B/slot)
+#   v_w (i8):  4 * 8 * 8 * 512 = 131072 f32 (2048B/slot)
+#   v_meta:    4 * 8 * 8 * 96  = 24576 f32  (sum0[32], sum1[32], sv, pad[31])
+#   pdh_k_w:   4 * 9 * 512     = 18432 f32
+#   pdh_k_wd:  4 * 9 * 256     = 9216 f32
+#   pdh_v_w:   4 * 9 * 512     = 18432 f32
+#   pdh_v_m:   4 * 9 * 96      = 3456 f32
+#   prep_ctrl: 256 f32 (0..199:d_k, 200..201:tr, 202..203:at, 204..205:last_tr, 206..207:last_at)
+#   prep_tr:   512 f32 (cached tr_emb[512] for fast path)
+#   prep_at:   512 f32 (cached at_emb[512] for fast path)
+#   prep_kw:   4 * 8 * 512     = 16384 f32
+#   prep_kwd:  4 * 8 * 256     = 8192 f32
+#   prep_vw:   4 * 8 * 512     = 16384 f32
+#   prep_vm:   4 * 8 * 96      = 3072 f32
+#   prep_pkw:  4 * 512         = 2048 f32
+#   prep_pkwd: 4 * 256         = 1024 f32
+#   prep_pvw:  4 * 512         = 2048 f32
+#   prep_pvm:  4 * 96          = 384 f32
+#   last_map:  65536 f32
 #   last_mout: 1024 f32
-KMODEL_STATE_FLOATS = 32 + 1088 + 524288 + 4096 + 262144 + 65536 + 262144 + 40960 + 36864 + 9216 + 36864 + 5760 + 65536 + 1024
+#   work:      262144 f32 (1.0 MiB L2-hot intermediate activation workspace)
+KMODEL_STATE_FLOATS = (
+  32 + 1088 + 524288 + 4096
+  + 131072 + 65536 + 131072 + 24576
+  + 18432 + 9216 + 18432 + 3456
+  + 256 + 512 + 512 + 16384 + 8192 + 16384 + 3072 + 2048 + 1024 + 2048 + 384
+  + 65536 + 1024 + 262144
+)  # 1,310,720 f32 (5.00 MiB)
 
 KM_COMMON_C = HMX_F32_C + r"""
 enum {
@@ -33,15 +53,27 @@ enum {
   KM_OFF_FEAT      = 32 + 1088,
   KM_OFF_MN        = 32 + 1088 + 524288,
   KM_OFF_K_W       = 32 + 1088 + 524288 + 4096,
-  KM_OFF_K_WD      = 32 + 1088 + 524288 + 4096 + 262144,
-  KM_OFF_V_W       = 32 + 1088 + 524288 + 4096 + 262144 + 65536,
-  KM_OFF_V_META    = 32 + 1088 + 524288 + 4096 + 262144 + 65536 + 262144,
-  KM_OFF_PDH_K_W   = 32 + 1088 + 524288 + 4096 + 262144 + 65536 + 262144 + 40960,
-  KM_OFF_PDH_K_WD  = 32 + 1088 + 524288 + 4096 + 262144 + 65536 + 262144 + 40960 + 36864,
-  KM_OFF_PDH_V_W   = 32 + 1088 + 524288 + 4096 + 262144 + 65536 + 262144 + 40960 + 36864 + 9216,
-  KM_OFF_PDH_V_M   = 32 + 1088 + 524288 + 4096 + 262144 + 65536 + 262144 + 40960 + 36864 + 9216 + 36864,
-  KM_OFF_LAST_MAP  = 32 + 1088 + 524288 + 4096 + 262144 + 65536 + 262144 + 40960 + 36864 + 9216 + 36864 + 5760,
-  KM_OFF_LAST_MOUT = 32 + 1088 + 524288 + 4096 + 262144 + 65536 + 262144 + 40960 + 36864 + 9216 + 36864 + 5760 + 65536,
+  KM_OFF_K_WD      = KM_OFF_K_W + 131072,
+  KM_OFF_V_W       = KM_OFF_K_WD + 65536,
+  KM_OFF_V_META    = KM_OFF_V_W + 131072,
+  KM_OFF_PDH_K_W   = KM_OFF_V_META + 24576,
+  KM_OFF_PDH_K_WD  = KM_OFF_PDH_K_W + 18432,
+  KM_OFF_PDH_V_W   = KM_OFF_PDH_K_WD + 9216,
+  KM_OFF_PDH_V_M   = KM_OFF_PDH_V_W + 18432,
+  KM_OFF_PREP_CTRL = KM_OFF_PDH_V_M + 3456,
+  KM_OFF_PREP_TR   = KM_OFF_PREP_CTRL + 256,
+  KM_OFF_PREP_AT   = KM_OFF_PREP_TR + 512,
+  KM_OFF_PREP_KW   = KM_OFF_PREP_AT + 512,
+  KM_OFF_PREP_KWD  = KM_OFF_PREP_KW + 16384,
+  KM_OFF_PREP_VW   = KM_OFF_PREP_KWD + 8192,
+  KM_OFF_PREP_VM   = KM_OFF_PREP_VW + 16384,
+  KM_OFF_PREP_PKW  = KM_OFF_PREP_VM + 3072,
+  KM_OFF_PREP_PKWD = KM_OFF_PREP_PKW + 2048,
+  KM_OFF_PREP_PVW  = KM_OFF_PREP_PKWD + 1024,
+  KM_OFF_PREP_PVM  = KM_OFF_PREP_PVW + 2048,
+  KM_OFF_LAST_MAP  = KM_OFF_PREP_PVM + 384,
+  KM_OFF_LAST_MOUT = KM_OFF_LAST_MAP + 65536,
+  KM_OFF_WORK      = KM_OFF_LAST_MOUT + 1024,
 };
 
 static inline void km_copy_v(void *dst, const void *src, int n_vecs) {
@@ -53,7 +85,34 @@ static inline void km_zero_v(void *dst, int n_vecs) {
   for (int i = 0; i < n_vecs; i++) d[i] = z;
 }
 
-/* Register-resident broadcast horizontal reductions (ZERO stack store-to-load stalls!) */
+/* Fast 8-bit (2-store) HMX tile unpacker: skips L load and tl math! */
+static inline V km_unpack_row8(const uint8_t *set, const uint8_t *words, V step, int r) {
+  const V high = Q6_V_vsplat_R(0xffff), half = Q6_V_vsplat_R(32768);
+  const V scale = ((const V *)words)[6], bias = ((const V *)words)[7];
+  const V C = ((volatile V *)set)[r / 2], N = ((volatile V *)set)[16 + r / 2];
+  V c = r & 1 ? Q6_Vuw_vlsr_VuwR(C, 16) : Q6_V_vand_VV(C, high);
+  V f = r & 1 ? Q6_Vuw_vlsr_VuwR(N, 16) : Q6_V_vand_VV(N, high);
+  V k = Q6_Vw_vsub_VwVw(Q6_Vw_vsub_VwVw(Q6_Vw_vasl_VwR(c, 9), Q6_V_vsplat_R(1 << 24)), f);
+  V th = Q6_Vw_vadd_VwVw(f, Q6_Vw_vasl_VwR(Q6_Vw_vasr_VwR(Q6_Vw_vadd_VwVw(k, half), 16), 16));
+  V sum = maddf(to_float(th), F(256.0f), F(128.0f));
+  return maddf(mulf(sum, scale), step, bias);
+}
+
+/* Unpack 2 adjacent rows (2*r2, 2*r2+1) of an 8-bit HMX tile in one pass (1 volatile load each, zero branch!) */
+static inline void km_unpack_pair8(const uint8_t *set, const uint8_t *words, V sa, V sb, int r2, V *ya, V *yb) {
+  const V high = Q6_V_vsplat_R(0xffff), half = Q6_V_vsplat_R(32768), c24 = Q6_V_vsplat_R(1 << 24);
+  const V scale = ((const V *)words)[6], bias = ((const V *)words)[7];
+  const V C = ((volatile V *)set)[r2], N = ((volatile V *)set)[16 + r2];
+  V ca = Q6_V_vand_VV(C, high), fa = Q6_V_vand_VV(N, high);
+  V cb = Q6_Vuw_vlsr_VuwR(C, 16), fb = Q6_Vuw_vlsr_VuwR(N, 16);
+  V ka = Q6_Vw_vsub_VwVw(Q6_Vw_vsub_VwVw(Q6_Vw_vasl_VwR(ca, 9), c24), fa);
+  V kb = Q6_Vw_vsub_VwVw(Q6_Vw_vsub_VwVw(Q6_Vw_vasl_VwR(cb, 9), c24), fb);
+  V tha = Q6_Vw_vadd_VwVw(fa, Q6_Vw_vasl_VwR(Q6_Vw_vasr_VwR(Q6_Vw_vadd_VwVw(ka, half), 16), 16));
+  V thb = Q6_Vw_vadd_VwVw(fb, Q6_Vw_vasl_VwR(Q6_Vw_vasr_VwR(Q6_Vw_vadd_VwVw(kb, half), 16), 16));
+  *ya = maddf(mulf(maddf(to_float(tha), F(256.0f), F(128.0f)), scale), sa, bias);
+  *yb = maddf(mulf(maddf(to_float(thb), F(256.0f), F(128.0f)), scale), sb, bias);
+}
+
 static inline V km_hsum_vec(V x) {
   x = addf(x, Q6_V_vror_VR(x, 64));
   x = addf(x, Q6_V_vror_VR(x, 32));
@@ -88,8 +147,6 @@ static inline V km_sigmoid_v(V x) {
   V inv = reciprocal_vec(addf(F(1.0f), e));
   return Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VwVw(Q6_V_vzero(), x), mulf(e, inv), inv);
 }
-
-/* Vectorized Cody-Waite sin/cos for HVX (|err| < 1e-6) */
 static inline void km_sincos_v(V x, V *s_out, V *c_out) {
   const V inv_pi2 = F(0.6366197723675814f);
   const V pi2_hi = F(1.5707963705062866f), pi2_lo = F(-4.3711390001862428e-8f);
@@ -114,8 +171,6 @@ static inline void km_sincos_v(V x, V *s_out, V *c_out) {
   *s_out = Q6_V_vmux_QVV(neg, Q6_V_vxor_VV(s0, sign_bit), s0);
   *c_out = Q6_V_vmux_QVV(neg, Q6_V_vxor_VV(c0, sign_bit), c0);
 }
-
-/* Inline 64-dim LayerNorm / RMSNorm on 2 HVX vectors (zero stack stalls!) */
 static inline void km_ln64_2v(V x0, V x1, V w0, V w1, V b0, V b1, V *y0, V *y1) {
   V mu = mulf(km_hsum_vec(addf(x0, x1)), F(1.0f / 64.0f));
   V d0 = subf(x0, mu), d1 = subf(x1, mu);
@@ -131,12 +186,11 @@ static inline void km_rms64_2v(V x0, V x1, V w0, V w1, V *y0, V *y1) {
   *y1 = mulf(mulf(x1, rsd), w1);
 }
 
-/* Helper: quantize rows with arbitrary valid_in <= pad_in (zero-pads tail on the fly!) */
 static inline void km_quant_rows_pad(const float *in, int in_stride, int valid_in, int pad_in,
                                      V *engine, V *step, int r0, int r1) {
   const int kt = pad_in / 32;
   const int full_v = valid_in / 32, rem = valid_in & 31;
-  const V sign = SIGN, magic = F(MAGIC), z = Q6_V_vzero();
+  const V sign = SIGN, magic = F(MAGIC), z = Q6_V_vzero(), absm = Q6_V_vsplat_R(0x7fffffff);
   V tail_mask = z;
   if (rem) {
     uint32_t mb[32] __attribute__((aligned(128)));
@@ -146,7 +200,6 @@ static inline void km_quant_rows_pad(const float *in, int in_stride, int valid_i
   for (int r = r0; r < r1; r += 2) {
     const float *ra = in + r * in_stride;
     const float *rb = (r + 1 < r1) ? in + (r + 1) * in_stride : 0;
-    const V absm = Q6_V_vsplat_R(0x7fffffff);
     V pa = F(1e-12f), pb = F(1e-12f);
     for (int k = 0; k < full_v; k++) {
       pa = Q6_Vw_vmax_VwVw(pa, Q6_V_vand_VV(((const HVX_UVector *)ra)[k], absm));
@@ -169,8 +222,10 @@ static inline void km_quant_rows_pad(const float *in, int in_stride, int valid_i
     const V ia = mulf(reciprocal_vec(pa), F(32767.0f));
     const V ib = mulf(reciprocal_vec(pb), F(32767.0f));
     for (int k = 0; k < kt; k++) {
-      V va = (k < full_v) ? ((const HVX_UVector *)ra)[k] : (k == full_v && rem ? Q6_V_vand_VV(((const HVX_UVector *)ra)[k], tail_mask) : z);
-      V vb = rb ? ((k < full_v) ? ((const HVX_UVector *)rb)[k] : (k == full_v && rem ? Q6_V_vand_VV(((const HVX_UVector *)rb)[k], tail_mask) : z)) : z;
+      V va = (k < full_v) ? ((const HVX_UVector *)ra)[k]
+           : (k == full_v && rem ? Q6_V_vand_VV(((const HVX_UVector *)ra)[k], tail_mask) : z);
+      V vb = rb ? ((k < full_v) ? ((const HVX_UVector *)rb)[k]
+           : (k == full_v && rem ? Q6_V_vand_VV(((const HVX_UVector *)rb)[k], tail_mask) : z)) : z;
       V x = maddf(va, ia, magic), y = rb ? maddf(vb, ib, magic) : magic;
       engine[k * 16 + r / 2] = Q6_V_vxor_VV(Q6_Vh_vshuffe_VhVh(y, x), sign);
     }
@@ -178,747 +233,17 @@ static inline void km_quant_rows_pad(const float *in, int in_stride, int valid_i
 }
 """
 
-# ***** 1. DMA-Overlapped 2xHVX + HMX Linear with Fused Epilogue *****
-KM_LIN_C = KM_COMMON_C + r"""
-enum { KM_LIN_RING = 16 };
-static volatile int g_km_lin_busy[KM_LIN_RING] __attribute__((aligned(64)));
-
-static struct {
-  const float *in, *add_src, *scale_vec;
-  float *out;
-  const V *curve;
-  V *engine, *step;
-  uint8_t *tiles;
-  const uint8_t *w_words;
-  int brows, nblk, in_f, pad_in, out_f, pad_out, planes;
-  int act, add_mode, has_scale;
-  int first_tile, chunk_tiles, per_job, slot_base;
-} g_km_lin;
-
-static void km_lin_quant_worker(const DspJob *j, int worker, int i) {
-  (void)j; (void)worker;
-  const int b = i >> 1, half = i & 1;
-  const int rlen = g_km_lin.brows - b * 32 < 32 ? g_km_lin.brows - b * 32 : 32;
-  const int mid = ((rlen + 1) / 2 + 1) & ~1;
-  const int r0 = half ? mid : 0, r1 = half ? rlen : (mid < rlen ? mid : rlen);
-  if (r0 >= r1) return;
-  const int kt = g_km_lin.pad_in / 32;
-  km_quant_rows_pad(g_km_lin.in + b * 32 * g_km_lin.in_f, g_km_lin.in_f, g_km_lin.in_f, g_km_lin.pad_in,
-                    g_km_lin.engine + b * kt * 16, g_km_lin.step + b * 32, r0, r1);
-}
-
-static void km_lin_unpack_worker(const DspJob *j, int worker, int job_i) {
-  (void)worker;
-  const int first = j->band, count = j->tiles, per = j->per, nblk = j->hidden;
-  const int slot_base = j->n;
-  const uint8_t *words = (const uint8_t *)j->p;
-  const int brows = g_km_lin.brows, out_f = g_km_lin.out_f, pad_out = g_km_lin.pad_out, planes = g_km_lin.planes;
-  const int act = g_km_lin.act, add_mode = g_km_lin.add_mode, has_scale = g_km_lin.has_scale;
-  const int full_out = (out_f == pad_out);
-  Curve cv;
-  if (act == 2) cv = curve_of(g_km_lin.curve);
-
-  const int total_t = count * nblk;
-  const int t0 = job_i * per, t1 = (t0 + per < total_t) ? (t0 + per) : total_t;
-  for (int ti = t0; ti < t1; ti++) {
-    const int n = ti / nblk, b = ti % nblk;
-    const int col_tile = first + n;
-    const int col0 = col_tile * 32;
-    const int rlen = brows - b * 32 < 32 ? brows - b * 32 : 32;
-    const int slot = (slot_base + ti) & (KM_LIN_RING - 1);
-    const uint8_t *set = g_km_lin.tiles + slot * 6144;
-    const uint8_t *tw = words + n * 1024;
-    const V *step = g_km_lin.step + b * 32;
-    const V sc = has_scale ? ((const HVX_UVector *)g_km_lin.scale_vec)[col_tile] : F(1.0f);
-    for (int r = 0; r < rlen; r++) {
-      V y = hmx_f32_unpack_row(set, tw, step[r], r, planes);
-      if (act == 1) y = POSITIVE_V(y);
-      else if (act == 2) y = subf(POSITIVE_V(y), eval_curve(ABS_V(y), &cv));
-      if (has_scale && add_mode != 3) y = mulf(y, sc);
-      if (add_mode == 1) y = addf(y, *(const HVX_UVector *)(g_km_lin.add_src + (b * 32 + r) * out_f + col0));
-      else if (add_mode == 2) y = addf(y, *(const HVX_UVector *)(g_km_lin.add_src + col0));
-      else if (add_mode == 3) y = maddf(y, sc, *(const HVX_UVector *)(g_km_lin.add_src + (b * 32 + r) * out_f + col0));
-      if (full_out || col0 + 32 <= out_f) {
-        *(HVX_UVector *)(g_km_lin.out + (b * 32 + r) * out_f + col0) = y;
-      } else {
-        float tmp[32] __attribute__((aligned(128)));
-        *(V *)tmp = y;
-        float *dst = g_km_lin.out + (b * 32 + r) * out_f + col0;
-        for (int c = 0; col0 + c < out_f; c++) dst[c] = tmp[c];
-      }
-    }
-    dsp_store_release(&g_km_lin_busy[slot], 0);
-  }
-}
-
-__attribute__((noinline, target("no-hvx")))
-static void km_hmx_linear_run(DspCtx *ctx, const float *in, float *out, const uint8_t *w_base, const uint32_t *w_sizes,
-                              const V *curve, const float *add_src, const float *scale_vec,
-                              int n_chunks, int rows, int in_f, int pad_in, int out_f, int pad_out,
-                              int planes, int act, int add_mode, int has_scale) {
-  enum { SLOT = 128 << 10, SLOTS = 8 };
-  uint8_t *const vtcm = ctx->vtcm;
-  const int kt = pad_in / 32, nt = pad_out / 32;
-  const int per_chunk = SLOT / (kt * 1024 * planes + 1024);
-  const int max_batch = (kt <= 48) ? 64 : 32;
-  V *const engine = (V *)(vtcm + 1024 * 1024);          /* 1024..1216 KiB (192 KiB) */
-  V *const step = (V *)(vtcm + 1216 * 1024);            /* 1216..1232 KiB */
-  uint8_t *const tiles = vtcm + 1232 * 1024;            /* 1232..1328 KiB (2048B aligned for HMX!) */
-  V *const curve_vtcm = (V *)(vtcm + 1328 * 1024);
-  if (act == 2) dma_to_vtcm(curve, curve_vtcm, 512);
-
-  g_km_lin.in_f = in_f; g_km_lin.pad_in = pad_in; g_km_lin.out_f = out_f; g_km_lin.pad_out = pad_out;
-  g_km_lin.planes = planes; g_km_lin.act = act; g_km_lin.add_mode = add_mode; g_km_lin.has_scale = has_scale;
-  g_km_lin.curve = curve_vtcm; g_km_lin.scale_vec = scale_vec;
-  g_km_lin.engine = engine; g_km_lin.step = step; g_km_lin.tiles = tiles;
-
-  for (int batch0 = 0; batch0 < rows; batch0 += max_batch) {
-    const int brows = rows - batch0 < max_batch ? rows - batch0 : max_batch;
-    const int nblk = (brows + 31) / 32;
-    g_km_lin.in = in + batch0 * in_f;
-    g_km_lin.out = out + batch0 * out_f;
-    g_km_lin.add_src = (add_mode == 1 || add_mode == 3) ? (add_src + batch0 * out_f) : add_src;
-    g_km_lin.brows = brows; g_km_lin.nblk = nblk;
-
-    /* 1. Start weight DMA BEFORE HVX quantization so DDR->VTCM overlaps with 2xHVX quant! */
-    DspDmaDesc dm[16] __attribute__((aligned(64)));
-    DspDmaDesc *tail = 0;
-    int queued = 0, used = 0, byte_off = 0;
-    #define KM_Q_NEXT() do { \
-      if (queued < n_chunks) { \
-        int qi = queued++; volatile DspDmaDesc *d = &dm[qi & 15]; \
-        if (qi == 0) dma_start(d, w_base + byte_off, vtcm + (qi % SLOTS) * SLOT, w_sizes[qi]); \
-        else dma_chain(tail, d, w_base + byte_off, vtcm + (qi % SLOTS) * SLOT, w_sizes[qi]); \
-        byte_off += w_sizes[qi]; tail = (DspDmaDesc *)d; \
-      } \
-    } while (0)
-    for (int i = 0; i < SLOTS; i++) KM_Q_NEXT();
-
-    DspJob jq = {0};
-    const int q_jobs = (brows <= 2) ? 1 : (nblk * 2);
-    const int q_gid = ctx->post(km_lin_quant_worker, &jq, q_jobs, 0, 0, 0, -1);
-    for (int i = 0; i < KM_LIN_RING; i++) g_km_lin_busy[i] = 0;
-    ctx->finish(q_gid);
-
-    const int per_job = (brows <= 4) ? 4 : 1;
-    int chunk_gids[64];
-    int total_issued = 0;
-    int c_idx = 0;
-
-    for (int first = 0; first < nt; first += per_chunk, c_idx++) {
-      const int count = nt - first < per_chunk ? nt - first : per_chunk;
-      dma_wait(&dm[used & 15]);
-      const uint8_t *w_slot = vtcm + (used % SLOTS) * SLOT;
-      const uint8_t *words = w_slot + count * kt * 1024 * planes;
-      const int total_t = count * nblk;
-      const int n_jobs = (total_t + per_job - 1) / per_job;
-      const int base = dsp_load_acquire(ctx->tiles_done);
-      DspJob ju = {0};
-      ju.p = words; ju.band = first; ju.tiles = count; ju.hidden = nblk; ju.per = per_job; ju.n = total_issued;
-      chunk_gids[c_idx] = ctx->post(km_lin_unpack_worker, &ju, n_jobs, 1, base + 1, 1, -1);
-
-      int in_job = 0;
-      for (int n = 0; n < count; n++) {
-        for (int b = 0; b < nblk; b++) {
-          const int slot = total_issued & (KM_LIN_RING - 1);
-          while (dsp_load_acquire(&g_km_lin_busy[slot]) && !dsp_load_acquire(ctx->dead)) ctx->pause();
-          uint8_t *set = tiles + slot * 6144;
-          if (planes == 2) hmx_sums16(engine + b * kt * 16, w_slot + n * kt * 2048, set, words + n * 1024, (unsigned)kt * 2048u - 1u, kt * 1024);
-          else hmx_sums8(engine + b * kt * 16, w_slot + n * kt * 1024, set, words + n * 1024, (unsigned)kt * 2048u - 1u);
-          __asm__ volatile("{ syncht }" ::: "memory");
-          dsp_store_release(&g_km_lin_busy[slot], 1);
-          total_issued++;
-          in_job++;
-          if (in_job == per_job || (n == count - 1 && b == nblk - 1)) {
-            dsp_add_release(ctx->tiles_done, 1);
-            in_job = 0;
-          }
-        }
-      }
-      used++;
-      if (queued < n_chunks) {
-        if (queued >= SLOTS) ctx->finish(chunk_gids[queued - SLOTS]);
-        KM_Q_NEXT();
-      }
-    }
-    while (used < queued) { dma_wait(&dm[used & 15]); used++; }
-    for (int i = (c_idx > SLOTS ? c_idx - SLOTS : 0); i < c_idx; i++) ctx->finish(chunk_gids[i]);
-    #undef KM_Q_NEXT
-  }
-}
-"""
-
-# ***** 2. 3-Buffer Pipelined 2xHVX + HMX Streaming KV Attention (TS + PDH) *****
-KM_ATTN_C = KM_COMMON_C + r"""
-/* 5-stage HVX vshuff K-tile packer: packs up to 32 rows of 64 f32 -> 4096B w_tile + 1024B wd_tile (ZERO scalar transpose!) */
-static inline void km_pack_k_tile_hvx(const float *K_rows, int row_stride, int nrows,
-                                      int norm_mode, V nw0, V nw1, V nb0, V nb1,
-                                      uint8_t *w_tile, uint8_t *wd_tile) {
-  const V magic = F(MAGIC), lim = Q6_V_vsplat_R(32639), nlim = Q6_V_vsplat_R(-32639);
-  const V half = Q6_Vh_vsplat_R(128), ones = Q6_Vb_vsplat_R(1), absm = Q6_V_vsplat_R(0x7fffffff), zero = Q6_V_vzero();
-  V a_hi[16], a_lo[16], b_tmp[16];
-  float scales[32] __attribute__((aligned(128)));
-
-  for (int r = 0; r < 16; r++) {
-    V q_lo = zero, q_hi = zero;
-    for (int p = 0; p < 2; p++) {
-      int c = r + p * 16;
-      if (c < nrows) {
-        const HVX_UVector *rp = (const HVX_UVector *)(K_rows + c * row_stride);
-        V v0 = rp[0], v1 = rp[1];
-        if (norm_mode == 1) km_ln64_2v(v0, v1, nw0, nw1, nb0, nb1, &v0, &v1);
-        else if (norm_mode == 2) km_rms64_2v(v0, v1, nw0, nw1, &v0, &v1);
-        V pa = Q6_Vw_vmax_VwVw(Q6_Vw_vmax_VwVw(Q6_V_vand_VV(v0, absm), Q6_V_vand_VV(v1, absm)), F(1e-12f));
-        for (int rot = 64; rot >= 4; rot >>= 1) pa = Q6_Vw_vmax_VwVw(pa, Q6_V_vror_VR(pa, rot));
-        V inv = mulf(reciprocal_vec(pa), F(32639.0f));
-        float sb[32] __attribute__((aligned(128))); *(V *)sb = pa;
-        scales[c] = sb[0] * (1.0f / 32639.0f) * 256.0f * 0.125f;
-        V i0 = Q6_Vw_vmax_VwVw(Q6_Vw_vmin_VwVw(Q6_Vw_vsub_VwVw(maddf(v0, inv, magic), magic), lim), nlim);
-        V i1 = Q6_Vw_vmax_VwVw(Q6_Vw_vmin_VwVw(Q6_Vw_vsub_VwVw(maddf(v1, inv, magic), magic), lim), nlim);
-        V q64 = Q6_Vh_vpacke_VwVw(i1, i0);
-        if (p == 0) q_lo = q64; else q_hi = q64;
-      } else {
-        scales[c] = 1e-12f;
-      }
-    }
-    /* Pack row r (bytes 0..63) and row r+16 (bytes 64..127) into 1 vector each for hi and lo bytes! */
-    a_hi[r] = Q6_Vb_vpacko_VhVh(Q6_Vh_vadd_VhVh(q_hi, half), Q6_Vh_vadd_VhVh(q_lo, half));
-    a_lo[r] = Q6_Vb_vpacke_VhVh(q_hi, q_lo);
-  }
-
-  /* 4 stages of vshuff(-4) + 1 stage of 64-byte valign -> exact 16 HMX vectors (kg=0..7 tile 0, kg=8..15 tile 1)! */
-  V *wh_out = (V *)w_tile;
-  V *wl_out = (V *)(w_tile + 2048);
-  V sum_hi = zero, sum_lo = zero;
-  for (int plane = 0; plane < 2; plane++) {
-    V *a = (plane == 0) ? a_hi : a_lo;
-    V *b = b_tmp;
-    for (int st = 0; st < 4; st++) {
-      for (int i = 0; i < 8; i++) {
-        VV w = Q6_W_vshuff_VVR(a[i + 8], a[i], -4);
-        b[2 * i] = Q6_V_lo_W(w); b[2 * i + 1] = Q6_V_hi_W(w);
-      }
-      V *t = a; a = b; b = t;
-    }
-    V *dst = (plane == 0) ? wh_out : wl_out;
-    V ssum = zero;
-    for (int k = 0; k < 8; k++) {
-      V u = a[k + 8], v = a[k];
-      V lo = Q6_V_valign_VVR(u, Q6_V_vror_VR(v, 64), 64);
-      V hi = Q6_V_valign_VVR(Q6_V_vror_VR(u, 64), v, 64);
-      dst[2 * k] = lo; dst[2 * k + 1] = hi;
-      ssum = Q6_Vw_vadd_VwVw(ssum, Q6_Vw_vrmpy_VbVb(lo, ones));
-      ssum = Q6_Vw_vadd_VwVw(ssum, Q6_Vw_vrmpy_VbVb(hi, ones));
-    }
-    if (plane == 0) sum_hi = ssum; else sum_lo = ssum;
-  }
-
-  V *wd = (V *)wd_tile;
-  V m128_h = Q6_Vw_vsub_VwVw(zero, Q6_Vw_vasl_VwR(sum_hi, 7));
-  V m128_l = Q6_Vw_vsub_VwVw(zero, Q6_Vw_vasl_VwR(sum_lo, 7));
-  wd[0] = Q6_V_vsplat_R(7 << 10);  wd[1] = Q6_Vw_vadd_VwVw(m128_h, Q6_V_vsplat_R(1 << 24));
-  wd[2] = Q6_V_vsplat_R(16 << 10); wd[3] = m128_h;
-  wd[4] = Q6_V_vsplat_R(11 << 10); wd[5] = Q6_Vw_vadd_VwVw(m128_l, Q6_V_vsplat_R(1 << 20));
-  wd[6] = *(const V *)scales;      wd[7] = zero;
-}
-
-/* 3-op HVX vshuff V-slot packer (strided input from fused QKV!) */
-static inline void km_pack_v_slot_strided(const float *V_rows, int row_stride, int nrows, uint8_t *slot_w, float *slot_meta) {
-  const V absm = Q6_V_vsplat_R(0x7fffffff), magic = F(MAGIC);
-  const V lim = Q6_V_vsplat_R(32639), nlim = Q6_V_vsplat_R(-32639);
-  const V half = Q6_Vh_vsplat_R(128), ones = Q6_Vb_vsplat_R(1), zero = Q6_V_vzero();
-  V mxv = F(1e-12f);
-  for (int k = 0; k < nrows; k++) {
-    const HVX_UVector *rp = (const HVX_UVector *)(V_rows + k * row_stride);
-    mxv = Q6_Vw_vmax_VwVw(mxv, Q6_V_vand_VV(rp[0], absm));
-    mxv = Q6_Vw_vmax_VwVw(mxv, Q6_V_vand_VV(rp[1], absm));
-  }
-  for (int rot = 64; rot >= 4; rot >>= 1) mxv = Q6_Vw_vmax_VwVw(mxv, Q6_V_vror_VR(mxv, rot));
-  float mxb[32] __attribute__((aligned(128))); *(V *)mxb = mxv;
-  float sv = mxb[0] * (1.0f / 32639.0f);
-  V inv = mulf(reciprocal_vec(mxv), F(32639.0f));
-
-  V *t0_hi = (V *)(slot_w + 0), *t0_lo = (V *)(slot_w + 1024);
-  V *t1_hi = (V *)(slot_w + 2048), *t1_lo = (V *)(slot_w + 3072);
-  V sh0 = zero, sh1 = zero, sl0 = zero, sl1 = zero;
-  for (int g = 0; g < 8; g++) {
-    V rh[4], rl[4];
-    for (int u = 0; u < 4; u++) {
-      int k = g * 4 + u;
-      if (k < nrows) {
-        const HVX_UVector *rp = (const HVX_UVector *)(V_rows + k * row_stride);
-        V i0 = Q6_Vw_vmax_VwVw(Q6_Vw_vmin_VwVw(Q6_Vw_vsub_VwVw(maddf(rp[0], inv, magic), magic), lim), nlim);
-        V i1 = Q6_Vw_vmax_VwVw(Q6_Vw_vmin_VwVw(Q6_Vw_vsub_VwVw(maddf(rp[1], inv, magic), magic), lim), nlim);
-        V q64 = Q6_Vh_vpacke_VwVw(i1, i0);
-        V qp = Q6_Vh_vadd_VhVh(q64, half);
-        rh[u] = Q6_Vb_vpacko_VhVh(qp, qp);
-        rl[u] = Q6_Vb_vpacke_VhVh(q64, q64);
-      } else {
-        rh[u] = zero; rl[u] = zero;
-      }
-    }
-    V hp02 = Q6_V_lo_W(Q6_W_vshuff_VVR(rh[2], rh[0], -1));
-    V hp13 = Q6_V_lo_W(Q6_W_vshuff_VVR(rh[3], rh[1], -1));
-    VV hw = Q6_W_vshuff_VVR(hp13, hp02, -1);
-    V h0 = Q6_V_lo_W(hw), h1 = Q6_V_hi_W(hw);
-    t0_hi[g] = h0; t1_hi[g] = h1;
-    sh0 = Q6_Vw_vadd_VwVw(sh0, Q6_Vw_vrmpy_VbVb(h0, ones));
-    sh1 = Q6_Vw_vadd_VwVw(sh1, Q6_Vw_vrmpy_VbVb(h1, ones));
-
-    V lp02 = Q6_V_lo_W(Q6_W_vshuff_VVR(rl[2], rl[0], -1));
-    V lp13 = Q6_V_lo_W(Q6_W_vshuff_VVR(rl[3], rl[1], -1));
-    VV lw = Q6_W_vshuff_VVR(lp13, lp02, -1);
-    V l0 = Q6_V_lo_W(lw), l1 = Q6_V_hi_W(lw);
-    t0_lo[g] = l0; t1_lo[g] = l1;
-    sl0 = Q6_Vw_vadd_VwVw(sl0, Q6_Vw_vrmpy_VbVb(l0, ones));
-    sl1 = Q6_Vw_vadd_VwVw(sl1, Q6_Vw_vrmpy_VbVb(l1, ones));
-  }
-  V *mp = (V *)slot_meta;
-  mp[0] = sh0; mp[1] = sh1; mp[2] = sl0; mp[3] = sl1;
-  slot_meta[128] = sv;
-}
-
-static inline void km_build_v_hmx(uint8_t *v_w, uint8_t *v_wd, float *sv_arr,
-                                  const uint8_t *cached_vw, const float *cached_vm, int n_cached,
-                                  const uint8_t *live_vw, const float *live_vm, int n_live, int kt_v) {
-  const int plane = kt_v * 1024;
-  V sh0 = Q6_V_vzero(), sh1 = Q6_V_vzero(), sl0 = Q6_V_vzero(), sl1 = Q6_V_vzero();
-  for (int s = 0; s < kt_v; s++) {
-    uint8_t *d0h = v_w + s * 1024, *d0l = v_w + plane + s * 1024;
-    uint8_t *d1h = v_w + 2 * plane + s * 1024, *d1l = v_w + 3 * plane + s * 1024;
-    if (s < n_cached) {
-      const uint8_t *sw = cached_vw + s * 4096;
-      const V *sm = (const V *)(cached_vm + s * 160);
-      km_copy_v(d0h, sw + 0, 8); km_copy_v(d0l, sw + 1024, 8);
-      km_copy_v(d1h, sw + 2048, 8); km_copy_v(d1l, sw + 3072, 8);
-      sh0 = Q6_Vw_vadd_VwVw(sh0, sm[0]); sh1 = Q6_Vw_vadd_VwVw(sh1, sm[1]);
-      sl0 = Q6_Vw_vadd_VwVw(sl0, sm[2]); sl1 = Q6_Vw_vadd_VwVw(sl1, sm[3]);
-      sv_arr[s] = cached_vm[s * 160 + 128];
-    } else if (s < n_cached + n_live) {
-      int ls = s - n_cached;
-      const uint8_t *sw = live_vw + ls * 4096;
-      const V *sm = (const V *)(live_vm + ls * 160);
-      km_copy_v(d0h, sw + 0, 8); km_copy_v(d0l, sw + 1024, 8);
-      km_copy_v(d1h, sw + 2048, 8); km_copy_v(d1l, sw + 3072, 8);
-      sh0 = Q6_Vw_vadd_VwVw(sh0, sm[0]); sh1 = Q6_Vw_vadd_VwVw(sh1, sm[1]);
-      sl0 = Q6_Vw_vadd_VwVw(sl0, sm[2]); sl1 = Q6_Vw_vadd_VwVw(sl1, sm[3]);
-      sv_arr[s] = live_vm[ls * 160 + 128];
-    } else {
-      km_zero_v(d0h, 8); km_zero_v(d0l, 8); km_zero_v(d1h, 8); km_zero_v(d1l, 8);
-      sv_arr[s] = 0.0f;
-    }
-  }
-  const V e0 = Q6_V_vsplat_R(7 << 10), e1 = Q6_V_vsplat_R(16 << 10), e2 = Q6_V_vsplat_R(11 << 10);
-  const V c24 = Q6_V_vsplat_R(1 << 24), c20 = Q6_V_vsplat_R(1 << 20), scv = F(256.0f), zv = Q6_V_vzero();
-  V sh[2] = {sh0, sh1}, sl[2] = {sl0, sl1};
-  for (int nt = 0; nt < 2; nt++) {
-    V *wd = (V *)(v_wd + nt * 1024);
-    V m128_h = Q6_Vw_vsub_VwVw(zv, Q6_Vw_vasl_VwR(sh[nt], 7));
-    V m128_l = Q6_Vw_vsub_VwVw(zv, Q6_Vw_vasl_VwR(sl[nt], 7));
-    wd[0] = e0; wd[1] = Q6_Vw_vadd_VwVw(m128_h, c24);
-    wd[2] = e1; wd[3] = m128_h;
-    wd[4] = e2; wd[5] = Q6_Vw_vadd_VwVw(m128_l, c20);
-    wd[6] = scv; wd[7] = zv;
-  }
-}
-
-/* 3-ring-buffer VTCM head workspace: EVERY HMX array strictly 2048-byte aligned! */
-typedef struct {
-  uint8_t k_w[12 * 4096];          /*  49152 B (2048B aligned) */
-  uint8_t k_wd[12 * 1024];         /*  12288 B (2048B aligned) */
-  uint8_t v_w[4 * 11 * 1024];      /*  45056 B (2048B aligned) */
-  uint8_t v_wd[2 * 1024];          /*   2048 B (2048B aligned) */
-  uint8_t live_vw[2 * 4096];       /*   8192 B (2048B aligned) */
-  float   live_vm[2 * 160];        /*   1280 B */
-  float   sv_arr[32];              /*    128 B */
-  uint8_t _pad_meta[640];          /*    640 B -> total 2048 B */
-  V       q_eng[2 * 32];           /*   8192 B (2048B aligned) */
-  V       q_step[64];              /*   8192 B (2048B aligned) */
-  V       p_eng[2 * 11 * 16];      /*  45056 B (2048B aligned) */
-  V       p_step[64];              /*   8192 B (2048B aligned) */
-  uint8_t qk_tiles[2 * 11 * 6144]; /* 135168 B (2048B aligned) */
-  uint8_t pv_tiles[2 * 2 * 6144];  /*  24576 B (2048B aligned) */
-  float   scores[2 * 32 * 352];    /*  90112 B (2048B aligned) */
-} KmHeadBuf; /* 438272 B (428 KiB) x 3 = 1284 KiB < 2048 KiB! */
-
-static struct {
-  float *state, *O;
-  const float *qkv, *qn_w, *qn_b, *kn_w, *kn_b, *act_bias;
-  KmHeadBuf *hb;
-  int slot, layer, is_pdh;
-} g_km_attn;
-
-/* Quantize 32 rows of Q (from fused QKV) with inline LayerNorm/RMSNorm into q_eng + q_step */
-static inline void km_norm_quant_q_block(const float *Q_base, int stride, int nrows,
-                                         int norm_mode, V nw0, V nw1, V nb0, V nb1, V *eng, V *step) {
-  const V sign = SIGN, magic = F(MAGIC), absm = Q6_V_vsplat_R(0x7fffffff), zero = Q6_V_vzero();
-  for (int r = 0; r < nrows; r += 2) {
-    const HVX_UVector *ra = (const HVX_UVector *)(Q_base + r * stride);
-    V a0 = ra[0], a1 = ra[1];
-    if (norm_mode == 1) km_ln64_2v(a0, a1, nw0, nw1, nb0, nb1, &a0, &a1);
-    else if (norm_mode == 2) km_rms64_2v(a0, a1, nw0, nw1, &a0, &a1);
-    V pa = Q6_Vw_vmax_VwVw(Q6_Vw_vmax_VwVw(Q6_V_vand_VV(a0, absm), Q6_V_vand_VV(a1, absm)), F(1e-12f));
-    for (int rot = 64; rot >= 4; rot >>= 1) pa = Q6_Vw_vmax_VwVw(pa, Q6_V_vror_VR(pa, rot));
-    step[r] = mulf(pa, F(1.0f / 32767.0f));
-    V ia = mulf(reciprocal_vec(pa), F(32767.0f));
-
-    V b0 = zero, b1 = zero, ib = zero;
-    if (r + 1 < nrows) {
-      const HVX_UVector *rb = (const HVX_UVector *)(Q_base + (r + 1) * stride);
-      b0 = rb[0]; b1 = rb[1];
-      if (norm_mode == 1) km_ln64_2v(b0, b1, nw0, nw1, nb0, nb1, &b0, &b1);
-      else if (norm_mode == 2) km_rms64_2v(b0, b1, nw0, nw1, &b0, &b1);
-      V pb = Q6_Vw_vmax_VwVw(Q6_Vw_vmax_VwVw(Q6_V_vand_VV(b0, absm), Q6_V_vand_VV(b1, absm)), F(1e-12f));
-      for (int rot = 64; rot >= 4; rot >>= 1) pb = Q6_Vw_vmax_VwVw(pb, Q6_V_vror_VR(pb, rot));
-      step[r + 1] = mulf(pb, F(1.0f / 32767.0f));
-      ib = mulf(reciprocal_vec(pb), F(32767.0f));
-    }
-    V xa0 = maddf(a0, ia, magic), yb0 = (r + 1 < nrows) ? maddf(b0, ib, magic) : magic;
-    V xa1 = maddf(a1, ia, magic), yb1 = (r + 1 < nrows) ? maddf(b1, ib, magic) : magic;
-    eng[0 * 16 + r / 2] = Q6_V_vxor_VV(Q6_Vh_vshuffe_VhVh(yb0, xa0), sign);
-    eng[1 * 16 + r / 2] = Q6_V_vxor_VV(Q6_Vh_vshuffe_VhVh(yb1, xa1), sign);
-  }
-}
-
-/* Worker: prep head h (2 parallel tasks: task 0 = Q + K + commit K; task 1 = V + commit V + build V HMX) */
-static void km_ts_prep_worker(const DspJob *j, int worker, int task) {
-  (void)worker;
-  const int h = j->n, slot = g_km_attn.slot, layer = g_km_attn.layer;
-  KmHeadBuf *b = &g_km_attn.hb[h % 3];
-  const float *qkv = g_km_attn.qkv;
-  if (task == 0) {
-    V qw0 = ((const HVX_UVector *)g_km_attn.qn_w)[0], qw1 = ((const HVX_UVector *)g_km_attn.qn_w)[1];
-    V qb0 = ((const HVX_UVector *)g_km_attn.qn_b)[0], qb1 = ((const HVX_UVector *)g_km_attn.qn_b)[1];
-    km_norm_quant_q_block(qkv + h * 64,           1536, 32, 1, qw0, qw1, qb0, qb1, b->q_eng,      b->q_step);
-    km_norm_quant_q_block(qkv + 32 * 1536 + h * 64, 1536, 32, 1, qw0, qw1, qb0, qb1, b->q_eng + 32, b->q_step + 32);
-
-    uint8_t *kw_cache = (uint8_t *)(g_km_attn.state + KM_OFF_K_W) + layer * 8 * 8 * 4096;
-    uint8_t *kwd_cache = (uint8_t *)(g_km_attn.state + KM_OFF_K_WD) + layer * 8 * 8 * 1024;
-    km_copy_v(b->k_w, kw_cache + h * 8 * 4096, 8 * 32);
-    km_copy_v(b->k_wd, kwd_cache + h * 8 * 1024, 8 * 8);
-    V kw0 = ((const HVX_UVector *)g_km_attn.kn_w)[0], kw1 = ((const HVX_UVector *)g_km_attn.kn_w)[1];
-    V kb0 = ((const HVX_UVector *)g_km_attn.kn_b)[0], kb1 = ((const HVX_UVector *)g_km_attn.kn_b)[1];
-    km_pack_k_tile_hvx(qkv + 512 + h * 64,           1536, 32, 1, kw0, kw1, kb0, kb1, b->k_w + 8 * 4096, b->k_wd + 8 * 1024);
-    km_pack_k_tile_hvx(qkv + 32 * 1536 + 512 + h * 64, 1536, 32, 1, kw0, kw1, kb0, kb1, b->k_w + 9 * 4096, b->k_wd + 9 * 1024);
-    km_copy_v(kw_cache + (h * 8 + slot) * 4096, b->k_w + 8 * 4096, 32);
-    km_copy_v(kwd_cache + (h * 8 + slot) * 1024, b->k_wd + 8 * 1024, 8);
-  } else {
-    uint8_t *vw_cache = (uint8_t *)(g_km_attn.state + KM_OFF_V_W) + layer * 8 * 8 * 4096;
-    float *vm_cache = g_km_attn.state + KM_OFF_V_META + layer * 8 * 8 * 160;
-    km_pack_v_slot_strided(qkv + 1024 + h * 64,           1536, 32, b->live_vw,        b->live_vm);
-    km_pack_v_slot_strided(qkv + 32 * 1536 + 1024 + h * 64, 1536, 32, b->live_vw + 4096, b->live_vm + 160);
-    km_build_v_hmx(b->v_w, b->v_wd, b->sv_arr, vw_cache + h * 8 * 4096, vm_cache + h * 8 * 160, 8, b->live_vw, b->live_vm, 2, 10);
-    km_copy_v(vw_cache + (h * 8 + slot) * 4096, b->live_vw, 32);
-    km_copy_v(vm_cache + (h * 8 + slot) * 160, b->live_vm, 5);
-  }
-}
-
-/* Worker: TS softmax + quantize P for head h (2 parallel tasks: blk 0 = tok_k [0..31], blk 1 = tok_live [32..63]) */
-static void km_ts_soft_worker(const DspJob *j, int worker, int blk) {
-  (void)worker;
-  const int h = j->n, slot = g_km_attn.slot;
-  KmHeadBuf *b = &g_km_attn.hb[h % 3];
-  float *scores = b->scores + blk * 32 * 320;
-  const uint8_t *qkt = b->qk_tiles + blk * 10 * 6144;
-  const V *qstep = b->q_step + blk * 32;
-  const V zero = Q6_V_vzero();
-  const float *ab = g_km_attn.act_bias;
-
-  if (blk == 0) {
-    /* tok_k: ONLY slots 0..slot-1 and slot 8 (self causal) are active! Slots slot..7 and 9 are strictly 0 after exp(-10000)! */
-    for (int r = 0; r < 32; r++) {
-      V *sr = (V *)(scores + r * 320);
-      V mxv = F(-1e30f);
-      for (int s = 0; s < slot; s++) {
-        V sc = hmx_f32_unpack_row(qkt + s * 6144, b->k_wd + s * 1024, qstep[r], r, 2);
-        sr[s] = sc; mxv = Q6_Vsf_vmax_VsfVsf(mxv, sc);
-      }
-      V sc8 = addf(hmx_f32_unpack_row(qkt + 8 * 6144, b->k_wd + 8 * 1024, qstep[r], r, 2), *(const HVX_UVector *)(ab + r * 64));
-      sr[8] = sc8; mxv = Q6_Vsf_vmax_VsfVsf(mxv, sc8);
-      V mx = km_hmax_vec(mxv);
-      V sumv = zero;
-      for (int s = 0; s < slot; s++) {
-        V e = km_expf(subf(sr[s], mx)); sr[s] = e; sumv = Q6_Vqf32_vadd_Vqf32Vsf(sumv, e);
-      }
-      V e8 = km_expf(subf(sr[8], mx)); sr[8] = e8; sumv = Q6_Vqf32_vadd_Vqf32Vsf(sumv, e8);
-      V inv = reciprocal_vec(km_hsum_vec(SF(sumv)));
-      for (int s = 0; s < slot; s++) sr[s] = mulf(sr[s], mulf(inv, F(b->sv_arr[s])));
-      for (int s = slot; s < 8; s++) sr[s] = zero;
-      sr[8] = mulf(sr[8], mulf(inv, F(b->sv_arr[8])));
-      sr[9] = zero;
-    }
-  } else {
-    /* tok_live: ONLY slot == `slot` is masked out (-10000)! Slot 9 has causal act_bias[32+r, 32..63]! */
-    for (int r = 0; r < 32; r++) {
-      V *sr = (V *)(scores + r * 320);
-      V mxv = F(-1e30f);
-      for (int s = 0; s < 10; s++) {
-        if (s == slot) continue;
-        V sc = hmx_f32_unpack_row(qkt + s * 6144, b->k_wd + s * 1024, qstep[r], r, 2);
-        if (s == 9) sc = addf(sc, *(const HVX_UVector *)(ab + (32 + r) * 64 + 32));
-        sr[s] = sc; mxv = Q6_Vsf_vmax_VsfVsf(mxv, sc);
-      }
-      V mx = km_hmax_vec(mxv);
-      V sumv = zero;
-      for (int s = 0; s < 10; s++) {
-        if (s == slot) continue;
-        V e = km_expf(subf(sr[s], mx)); sr[s] = e; sumv = Q6_Vqf32_vadd_Vqf32Vsf(sumv, e);
-      }
-      V inv = reciprocal_vec(km_hsum_vec(SF(sumv)));
-      for (int s = 0; s < 10; s++) {
-        if (s == slot) sr[s] = zero;
-        else sr[s] = mulf(sr[s], mulf(inv, F(b->sv_arr[s])));
-      }
-    }
-  }
-  hmx_f32_quant_rows(scores, b->p_eng + blk * 10 * 16, b->p_step + blk * 32, 32, 320);
-}
-
-/* Worker: unpack P@V for head h directly into O[64, 512] or O[33, 256] (2 parallel tasks: blk 0, blk 1) */
-static void km_attn_unpack_worker(const DspJob *j, int worker, int blk) {
-  (void)worker;
-  const int h = j->n, is_pdh = g_km_attn.is_pdh;
-  const int out_stride = is_pdh ? 256 : 512;
-  const int rlen = is_pdh ? (blk == 0 ? 32 : 1) : 32;
-  KmHeadBuf *b = &g_km_attn.hb[h % 3];
-  const uint8_t *pvt = b->pv_tiles + blk * 2 * 6144;
-  const V *pstep = b->p_step + blk * 32;
-  for (int n = 0; n < 2; n++) {
-    const uint8_t *tw = b->v_wd + n * 1024, *set = pvt + n * 6144;
-    for (int r = 0; r < rlen; r++)
-      ((V *)(g_km_attn.O + (blk * 32 + r) * out_stride + h * 64))[n] = hmx_f32_unpack_row(set, tw, pstep[r], r, 2);
-  }
-}
-
-__attribute__((noinline, target("no-hvx")))
-static void km_ts_attn_qkv_run(DspCtx *ctx, float *state, const float *qkv,
-                               const float *qn_w, const float *qn_b, const float *kn_w, const float *kn_b,
-                               const float *act_bias, float *O, int layer) {
-  const int slot = ((const int32_t *)(state + KM_OFF_HDR))[0];
-  KmHeadBuf *hb = (KmHeadBuf *)ctx->vtcm;
-  g_km_attn.state = state; g_km_attn.O = O; g_km_attn.qkv = qkv;
-  g_km_attn.qn_w = qn_w; g_km_attn.qn_b = qn_b; g_km_attn.kn_w = kn_w; g_km_attn.kn_b = kn_b;
-  g_km_attn.act_bias = act_bias; g_km_attn.hb = hb; g_km_attn.slot = slot; g_km_attn.layer = layer; g_km_attn.is_pdh = 0;
-
-  int prep_gid[8], soft_gid[8], unp_gid[8];
-  for (int i = 0; i < 8; i++) prep_gid[i] = soft_gid[i] = unp_gid[i] = -1;
-
-  DspJob jp = {0}; jp.n = 0;
-  prep_gid[0] = ctx->post(km_ts_prep_worker, &jp, 2, 0, 0, 0, -1);
-
-  for (int h = 0; h < 8; h++) {
-    /* Start prepping h+1 immediately once its ring buffer (h+1)%3 is free */
-    if (h + 1 < 8) {
-      int prev_owner = (h + 1) - 3;
-      DspJob jn = {0}; jn.n = h + 1;
-      prep_gid[h + 1] = ctx->post(km_ts_prep_worker, &jn, 2, 0, 0, 0, prev_owner >= 0 ? unp_gid[prev_owner] : -1);
-    }
-    ctx->finish(prep_gid[h]);
-    KmHeadBuf *b = &hb[h % 3];
-
-    /* HMX Q@K^T for head h (skipping -10000 masked slots!) */
-    for (int s = 0; s < slot; s++)
-      hmx_sums16(b->q_eng, b->k_w + s * 4096, b->qk_tiles + s * 6144, b->k_wd + s * 1024, 2 * 2048u - 1u, 2048);
-    hmx_sums16(b->q_eng, b->k_w + 8 * 4096, b->qk_tiles + 8 * 6144, b->k_wd + 8 * 1024, 2 * 2048u - 1u, 2048);
-
-    uint8_t *qkt1 = b->qk_tiles + 10 * 6144;
-    for (int s = 0; s < 10; s++) {
-      if (s == slot) continue;
-      hmx_sums16(b->q_eng + 32, b->k_w + s * 4096, qkt1 + s * 6144, b->k_wd + s * 1024, 2 * 2048u - 1u, 2048);
-    }
-    __asm__ volatile("{ syncht }" ::: "memory");
-
-    DspJob js = {0}; js.n = h;
-    soft_gid[h] = ctx->post(km_ts_soft_worker, &js, 2, 0, 0, 0, -1);
-
-    /* Overlap HMX P@V of head h-1 while 2xHVX runs softmax(h) + prep(h+1)! */
-    if (h > 0) {
-      int g = h - 1;
-      ctx->finish(soft_gid[g]);
-      KmHeadBuf *bg = &hb[g % 3];
-      for (int blk = 0; blk < 2; blk++)
-        for (int n = 0; n < 2; n++)
-          hmx_sums16(bg->p_eng + blk * 10 * 16, bg->v_w + n * 2 * 10240,
-                     bg->pv_tiles + (blk * 2 + n) * 6144, bg->v_wd + n * 1024, 10u * 2048u - 1u, 10240);
-      __asm__ volatile("{ syncht }" ::: "memory");
-      DspJob ju = {0}; ju.n = g;
-      unp_gid[g] = ctx->post(km_attn_unpack_worker, &ju, 2, 0, 0, 0, -1);
-    }
-  }
-  /* Final head h=7 P@V */
-  ctx->finish(soft_gid[7]);
-  KmHeadBuf *b7 = &hb[7 % 3];
-  for (int blk = 0; blk < 2; blk++)
-    for (int n = 0; n < 2; n++)
-      hmx_sums16(b7->p_eng + blk * 10 * 16, b7->v_w + n * 2 * 10240,
-                 b7->pv_tiles + (blk * 2 + n) * 6144, b7->v_wd + n * 1024, 10u * 2048u - 1u, 10240);
-  __asm__ volatile("{ syncht }" ::: "memory");
-  DspJob ju7 = {0}; ju7.n = 7;
-  unp_gid[7] = ctx->post(km_attn_unpack_worker, &ju7, 2, 0, 0, 0, -1);
-  ctx->finish(unp_gid[6]);
-  ctx->finish(unp_gid[7]);
-}
-
-/* PDH context update directly from raw ctx_kv[64, 512] (2xHVX across 4 heads!) */
-static void km_pdh_ctx_worker(const DspJob *j, int worker, int h) {
-  (void)worker;
-  float *state = (float *)j->x;
-  const float *ctx_kv = (const float *)j->p;
-  const float *kn = (const float *)j->q;
-  const int slot = j->n;
-  V kw0 = ((const HVX_UVector *)kn)[0], kw1 = ((const HVX_UVector *)kn)[1], z = Q6_V_vzero();
-  uint8_t *pkw = (uint8_t *)(state + KM_OFF_PDH_K_W);
-  uint8_t *pkwd = (uint8_t *)(state + KM_OFF_PDH_K_WD);
-  uint8_t *pvw = (uint8_t *)(state + KM_OFF_PDH_V_W);
-  float *pvm = state + KM_OFF_PDH_V_M;
-
-  km_pack_k_tile_hvx(ctx_kv + h * 64,            512, 32, 2, kw0, kw1, z, z, pkw + (h * 9 + slot) * 4096, pkwd + (h * 9 + slot) * 1024);
-  km_pack_k_tile_hvx(ctx_kv + 32 * 512 + h * 64, 512, 32, 2, kw0, kw1, z, z, pkw + (h * 9 + 8) * 4096,    pkwd + (h * 9 + 8) * 1024);
-  km_pack_v_slot_strided(ctx_kv + 256 + h * 64,            512, 32, pvw + (h * 9 + slot) * 4096, pvm + (h * 9 + slot) * 160);
-  km_pack_v_slot_strided(ctx_kv + 32 * 512 + 256 + h * 64, 512, 32, pvw + (h * 9 + 8) * 4096,    pvm + (h * 9 + 8) * 160);
-}
-
-__attribute__((noinline, target("no-hvx")))
-static void km_pdh_ctx_update_kv_run(DspCtx *ctx, float *state, const float *ctx_kv, const float *ctx_knorm) {
-  DspJob j = {0};
-  j.x = state; j.p = ctx_kv; j.q = ctx_knorm;
-  j.n = ((const int32_t *)(state + KM_OFF_HDR))[0];
-  ctx->finish(ctx->post(km_pdh_ctx_worker, &j, 4, 0, 0, 0, -1));
-}
-
-/* PDH attention (33 active tokens, 321 KV cols -> 11 tiles, 4 heads pipelined 2xHVX + HMX!) */
-static void km_pdh_prep_worker(const DspJob *j, int worker, int task) {
-  (void)worker;
-  const int h = j->n;
-  KmHeadBuf *b = &g_km_attn.hb[h % 3];
-  const float *qkv = g_km_attn.qkv;
-  const V z = Q6_V_vzero();
-  if (task == 0) {
-    V qw0 = ((const HVX_UVector *)g_km_attn.qn_w)[0], qw1 = ((const HVX_UVector *)g_km_attn.qn_w)[1];
-    km_norm_quant_q_block(qkv + h * 64,           768, 32, 2, qw0, qw1, z, z, b->q_eng,      b->q_step);
-    km_norm_quant_q_block(qkv + 32 * 768 + h * 64, 768, 1,  2, qw0, qw1, z, z, b->q_eng + 32, b->q_step + 32);
-
-    const uint8_t *pkw = (const uint8_t *)(g_km_attn.state + KM_OFF_PDH_K_W);
-    const uint8_t *pkwd = (const uint8_t *)(g_km_attn.state + KM_OFF_PDH_K_WD);
-    km_copy_v(b->k_w, pkw + h * 9 * 4096, 9 * 32);
-    km_copy_v(b->k_wd, pkwd + h * 9 * 1024, 9 * 8);
-    V kw0 = ((const HVX_UVector *)g_km_attn.kn_w)[0], kw1 = ((const HVX_UVector *)g_km_attn.kn_w)[1];
-    km_pack_k_tile_hvx(qkv + 256 + h * 64,           768, 32, 2, kw0, kw1, z, z, b->k_w + 9 * 4096,  b->k_wd + 9 * 1024);
-    km_pack_k_tile_hvx(qkv + 32 * 768 + 256 + h * 64, 768, 1,  2, kw0, kw1, z, z, b->k_w + 10 * 4096, b->k_wd + 10 * 1024);
-  } else {
-    const uint8_t *pvw = (const uint8_t *)(g_km_attn.state + KM_OFF_PDH_V_W);
-    const float *pvm = g_km_attn.state + KM_OFF_PDH_V_M;
-    km_pack_v_slot_strided(qkv + 512 + h * 64,           768, 32, b->live_vw,        b->live_vm);
-    km_pack_v_slot_strided(qkv + 32 * 768 + 512 + h * 64, 768, 1,  b->live_vw + 4096, b->live_vm + 160);
-    km_build_v_hmx(b->v_w, b->v_wd, b->sv_arr, pvw + h * 9 * 4096, pvm + h * 9 * 160, 9, b->live_vw, b->live_vm, 2, 11);
-  }
-}
-
-static void km_pdh_soft_worker(const DspJob *j, int worker, int blk) {
-  (void)worker;
-  const int h = j->n, rlen = (blk == 0) ? 32 : 1;
-  KmHeadBuf *b = &g_km_attn.hb[h % 3];
-  float *scores = b->scores + blk * 32 * 352;
-  const uint8_t *qkt = b->qk_tiles + blk * 11 * 6144;
-  const V *qstep = b->q_step + blk * 32;
-  const V zero = Q6_V_vzero();
-  /* Tile 10 has only lane 0 valid (col 320); lanes 1..31 are masked (-1e30) */
-  float m10_arr[32] __attribute__((aligned(128)));
-  m10_arr[0] = 0.0f;
-  for (int i = 1; i < 32; i++) m10_arr[i] = -1e30f;
-  const V mask10 = *(const V *)m10_arr;
-
-  for (int r = 0; r < rlen; r++) {
-    V *sr = (V *)(scores + r * 352);
-    V mxv = F(-1e30f);
-    for (int s = 0; s < 10; s++) {
-      V sc = hmx_f32_unpack_row(qkt + s * 6144, b->k_wd + s * 1024, qstep[r], r, 2);
-      sr[s] = sc; mxv = Q6_Vsf_vmax_VsfVsf(mxv, sc);
-    }
-    V sc10 = addf(hmx_f32_unpack_row(qkt + 10 * 6144, b->k_wd + 10 * 1024, qstep[r], r, 2), mask10);
-    sr[10] = sc10; mxv = Q6_Vsf_vmax_VsfVsf(mxv, sc10);
-    V mx = km_hmax_vec(mxv);
-    V sumv = zero;
-    for (int s = 0; s < 11; s++) {
-      V e = km_expf(subf(sr[s], mx)); sr[s] = e; sumv = Q6_Vqf32_vadd_Vqf32Vsf(sumv, e);
-    }
-    V inv = reciprocal_vec(km_hsum_vec(SF(sumv)));
-    for (int s = 0; s < 11; s++) sr[s] = mulf(sr[s], mulf(inv, F(b->sv_arr[s])));
-  }
-  hmx_f32_quant_rows(scores, b->p_eng + blk * 11 * 16, b->p_step + blk * 32, rlen, 352);
-}
-
-__attribute__((noinline, target("no-hvx")))
-static void km_pdh_attn_qkv_run(DspCtx *ctx, const float *state, const float *pqkv,
-                                const float *qn, const float *kn, float *O) {
-  KmHeadBuf *hb = (KmHeadBuf *)ctx->vtcm;
-  g_km_attn.state = (float *)state; g_km_attn.O = O; g_km_attn.qkv = pqkv;
-  g_km_attn.qn_w = qn; g_km_attn.kn_w = kn; g_km_attn.hb = hb; g_km_attn.is_pdh = 1;
-
-  int prep_gid[4], soft_gid[4], unp_gid[4];
-  for (int i = 0; i < 4; i++) prep_gid[i] = soft_gid[i] = unp_gid[i] = -1;
-
-  DspJob jp = {0}; jp.n = 0;
-  prep_gid[0] = ctx->post(km_pdh_prep_worker, &jp, 2, 0, 0, 0, -1);
-
-  for (int h = 0; h < 4; h++) {
-    if (h + 1 < 4) {
-      int prev_owner = (h + 1) - 3;
-      DspJob jn = {0}; jn.n = h + 1;
-      prep_gid[h + 1] = ctx->post(km_pdh_prep_worker, &jn, 2, 0, 0, 0, prev_owner >= 0 ? unp_gid[prev_owner] : -1);
-    }
-    ctx->finish(prep_gid[h]);
-    KmHeadBuf *b = &hb[h % 3];
-    for (int blk = 0; blk < 2; blk++) {
-      uint8_t *qkt = b->qk_tiles + blk * 11 * 6144;
-      for (int s = 0; s < 11; s++)
-        hmx_sums16(b->q_eng + blk * 32, b->k_w + s * 4096, qkt + s * 6144, b->k_wd + s * 1024, 2 * 2048u - 1u, 2048);
-    }
-    __asm__ volatile("{ syncht }" ::: "memory");
-    DspJob js = {0}; js.n = h;
-    soft_gid[h] = ctx->post(km_pdh_soft_worker, &js, 2, 0, 0, 0, -1);
-
-    if (h > 0) {
-      int g = h - 1;
-      ctx->finish(soft_gid[g]);
-      KmHeadBuf *bg = &hb[g % 3];
-      for (int blk = 0; blk < 2; blk++)
-        for (int n = 0; n < 2; n++)
-          hmx_sums16(bg->p_eng + blk * 11 * 16, bg->v_w + n * 2 * 11264,
-                     bg->pv_tiles + (blk * 2 + n) * 6144, bg->v_wd + n * 1024, 11u * 2048u - 1u, 11264);
-      __asm__ volatile("{ syncht }" ::: "memory");
-      DspJob ju = {0}; ju.n = g;
-      unp_gid[g] = ctx->post(km_attn_unpack_worker, &ju, 2, 0, 0, 0, -1);
-    }
-  }
-  ctx->finish(soft_gid[3]);
-  KmHeadBuf *b3 = &hb[3 % 3];
-  for (int blk = 0; blk < 2; blk++)
-    for (int n = 0; n < 2; n++)
-      hmx_sums16(b3->p_eng + blk * 11 * 16, b3->v_w + n * 2 * 11264,
-                 b3->pv_tiles + (blk * 2 + n) * 6144, b3->v_wd + n * 1024, 11u * 2048u - 1u, 11264);
-  __asm__ volatile("{ syncht }" ::: "memory");
-  DspJob ju3 = {0}; ju3.n = 3;
-  unp_gid[3] = ctx->post(km_attn_unpack_worker, &ju3, 2, 0, 0, 0, -1);
-  ctx->finish(unp_gid[2]);
-  ctx->finish(unp_gid[3]);
-}
-"""
-
-# ***** 3. 100% VTCM 2xHVX + 16-bit HMX NHWC Map Encoder *****
+# ***** 1. 100% VTCM 2xHVX + 8-bit HMX NHWC Map Encoder (~1.1 ms fresh, ~0.02 ms cached!) *****
 KM_MAP_C = KM_COMMON_C + r"""
 static struct {
   const float *nav_map, *w0, *gn, *zero_out;
-  float *state, *out_1024;
-  float *b0, *b1;
+  float *state, *out_1024, *b0, *b1, *patch, *gn_partials;
   uint8_t *w_vtcm, *tiles;
   const uint8_t *wd_vtcm;
   V *engine, *step, *silu_vtcm;
-  float *patch, *gn_partials;
-  int in_c, out_c, H, W, oH, oW, K_pad, kt, nt, G;
+  int in_c, out_c, H, W, oH, oW, K_pad, kt, nt;
   const float *conv_in;
   float *conv_out;
-  const float *gn_w, *gn_b;
   uint32_t nz_flag[2], diff_flag[2];
   float gn_mu[64], gn_sc[64], gn_bi[64];
 } g_km_map;
@@ -957,7 +282,6 @@ static void km_map_copy_worker(const DspJob *j, int worker, int i) {
   }
 }
 
-/* Conv0 (1->16, 256x256 -> 128x128 NHWC in VTCM b0) with 4-stage HVX vshuff 16x32 -> 32x16 transpose! */
 static void km_map_conv0_worker(const DspJob *j, int worker, int half) {
   (void)j; (void)worker;
   const int y0 = half * 64, y1 = y0 + 64;
@@ -1002,7 +326,6 @@ static void km_map_conv0_worker(const DspJob *j, int worker, int half) {
         acc = Q6_Vqf32_vadd_Vqf32Vqf32(acc, Q6_Vqf32_vmpy_VsfVsf(o2, F(w[8])));
         a[oc] = SF(acc);
       }
-      /* 4-stage vshuff(-4): [16 ch, 32 px] -> [32 px, 16 ch] (16 NHWC vectors of 2 pixels each) */
       V *pa = a, *pb = b;
       for (int st = 0; st < 4; st++) {
         for (int i = 0; i < 8; i++) {
@@ -1017,50 +340,29 @@ static void km_map_conv0_worker(const DspJob *j, int worker, int half) {
   }
 }
 
-/* 2xHVX NHWC GroupNorm + SiLU LUT (supports C=16, 32, 64 in VTCM!) */
 static void km_map_gn_pass1_worker(const DspJob *j, int worker, int half) {
   (void)worker;
   const int C = j->tiles, nvecs = j->sites;
   const V *x = (const V *)j->x;
   const int v0 = half * (nvecs / 2), v1 = v0 + (nvecs / 2);
-  V *out = (V *)(g_km_map.gn_partials + half * 64);
+  V *out = (V *)(g_km_map.gn_partials + half * 128);
   if (C <= 32) {
-    V s = Q6_V_vzero();
-    for (int i = v0; i < v1; i++) s = Q6_Vqf32_vadd_Vqf32Vsf(s, x[i]);
-    out[0] = SF(s);
-  } else {
-    V s0 = Q6_V_vzero(), s1 = Q6_V_vzero();
-    for (int i = v0; i < v1; i += 2) {
-      s0 = Q6_Vqf32_vadd_Vqf32Vsf(s0, x[i]);
-      s1 = Q6_Vqf32_vadd_Vqf32Vsf(s1, x[i + 1]);
-    }
-    out[0] = SF(s0); out[1] = SF(s1);
-  }
-}
-
-static void km_map_gn_pass2_worker(const DspJob *j, int worker, int half) {
-  (void)worker;
-  const int C = j->tiles, nvecs = j->sites;
-  const V *x = (const V *)j->x;
-  const int v0 = half * (nvecs / 2), v1 = v0 + (nvecs / 2);
-  V *out = (V *)(g_km_map.gn_partials + half * 64);
-  const V mu0 = ((const HVX_UVector *)g_km_map.gn_mu)[0];
-  if (C <= 32) {
-    V vv = Q6_V_vzero();
+    V s = Q6_V_vzero(), s2 = Q6_V_vzero();
     for (int i = v0; i < v1; i++) {
-      V d = subf(x[i], mu0);
-      vv = Q6_Vqf32_vadd_Vqf32Vqf32(vv, Q6_Vqf32_vmpy_VsfVsf(d, d));
+      V v = x[i];
+      s = Q6_Vqf32_vadd_Vqf32Vsf(s, v);
+      s2 = Q6_Vqf32_vadd_Vqf32Vqf32(s2, Q6_Vqf32_vmpy_VsfVsf(v, v));
     }
-    out[0] = SF(vv);
+    out[0] = SF(s); out[2] = SF(s2);
   } else {
-    const V mu1 = ((const HVX_UVector *)g_km_map.gn_mu)[1];
-    V vv0 = Q6_V_vzero(), vv1 = Q6_V_vzero();
+    V s0 = Q6_V_vzero(), s1 = Q6_V_vzero(), q0 = Q6_V_vzero(), q1 = Q6_V_vzero();
     for (int i = v0; i < v1; i += 2) {
-      V d0 = subf(x[i], mu0), d1 = subf(x[i + 1], mu1);
-      vv0 = Q6_Vqf32_vadd_Vqf32Vqf32(vv0, Q6_Vqf32_vmpy_VsfVsf(d0, d0));
-      vv1 = Q6_Vqf32_vadd_Vqf32Vqf32(vv1, Q6_Vqf32_vmpy_VsfVsf(d1, d1));
+      V a = x[i], b = x[i + 1];
+      s0 = Q6_Vqf32_vadd_Vqf32Vsf(s0, a); s1 = Q6_Vqf32_vadd_Vqf32Vsf(s1, b);
+      q0 = Q6_Vqf32_vadd_Vqf32Vqf32(q0, Q6_Vqf32_vmpy_VsfVsf(a, a));
+      q1 = Q6_Vqf32_vadd_Vqf32Vqf32(q1, Q6_Vqf32_vmpy_VsfVsf(b, b));
     }
-    out[0] = SF(vv0); out[1] = SF(vv1);
+    out[0] = SF(s0); out[1] = SF(s1); out[2] = SF(q0); out[3] = SF(q1);
   }
 }
 
@@ -1074,17 +376,13 @@ static void km_map_gn_pass3_worker(const DspJob *j, int worker, int half) {
   const V sc0 = ((const HVX_UVector *)g_km_map.gn_sc)[0];
   const V bi0 = ((const HVX_UVector *)g_km_map.gn_bi)[0];
   if (C <= 32) {
-    for (int i = v0; i < v1; i++) {
-      V y = maddf(subf(x[i], mu0), sc0, bi0);
-      x[i] = subf(POSITIVE_V(y), eval_curve(ABS_V(y), &cv));
-    }
+    for (int i = v0; i < v1; i++) { V y = maddf(subf(x[i], mu0), sc0, bi0); x[i] = subf(POSITIVE_V(y), eval_curve(ABS_V(y), &cv)); }
   } else {
     const V mu1 = ((const HVX_UVector *)g_km_map.gn_mu)[1];
     const V sc1 = ((const HVX_UVector *)g_km_map.gn_sc)[1];
     const V bi1 = ((const HVX_UVector *)g_km_map.gn_bi)[1];
     for (int i = v0; i < v1; i += 2) {
-      V y0 = maddf(subf(x[i], mu0), sc0, bi0);
-      V y1 = maddf(subf(x[i + 1], mu1), sc1, bi1);
+      V y0 = maddf(subf(x[i], mu0), sc0, bi0), y1 = maddf(subf(x[i + 1], mu1), sc1, bi1);
       x[i]     = subf(POSITIVE_V(y0), eval_curve(ABS_V(y0), &cv));
       x[i + 1] = subf(POSITIVE_V(y1), eval_curve(ABS_V(y1), &cv));
     }
@@ -1093,54 +391,39 @@ static void km_map_gn_pass3_worker(const DspJob *j, int worker, int half) {
 
 __attribute__((noinline, target("no-hvx")))
 static void km_map_gn_silu_nhwc(DspCtx *ctx, float *buf, const float *gw, const float *gb, int C, int HW, int G) {
-  const int nvecs = (C * HW) / 32;
-  const int cg = C / G;
+  const int nvecs = (C * HW) / 32, cg = C / G;
   const float inv_g = 1.0f / (float)(cg * HW);
   DspJob j = {0}; j.x = buf; j.tiles = C; j.sites = nvecs;
-
   ctx->finish(ctx->post(km_map_gn_pass1_worker, &j, 2, 0, 0, 0, -1));
-  float ch_sum[64];
-  const float *p0 = g_km_map.gn_partials, *p1 = g_km_map.gn_partials + 64;
+  float ch_sum[64], ch_sq[64];
+  const float *p0 = g_km_map.gn_partials, *p1 = g_km_map.gn_partials + 128;
   if (C == 16) {
-    for (int c = 0; c < 16; c++) ch_sum[c] = p0[c] + p0[16 + c] + p1[c] + p1[16 + c];
+    for (int c = 0; c < 16; c++) {
+      ch_sum[c] = p0[c] + p0[16 + c] + p1[c] + p1[16 + c];
+      ch_sq[c]  = p0[64 + c] + p0[80 + c] + p1[64 + c] + p1[80 + c];
+    }
   } else {
-    for (int c = 0; c < C; c++) ch_sum[c] = p0[c] + p1[c];
-  }
-  for (int g = 0; g < G; g++) {
-    float s = 0.0f;
-    for (int c = 0; c < cg; c++) s += ch_sum[g * cg + c];
-    float mu = s * inv_g;
-    for (int c = 0; c < cg; c++) {
-      g_km_map.gn_mu[g * cg + c] = mu;
-      if (C == 16) g_km_map.gn_mu[16 + g * cg + c] = mu;
+    for (int c = 0; c < C; c++) {
+      ch_sum[c] = p0[c] + p1[c];
+      ch_sq[c]  = p0[64 + c] + p1[64 + c];
     }
   }
-
-  ctx->finish(ctx->post(km_map_gn_pass2_worker, &j, 2, 0, 0, 0, -1));
-  if (C == 16) {
-    for (int c = 0; c < 16; c++) ch_sum[c] = p0[c] + p0[16 + c] + p1[c] + p1[16 + c];
-  } else {
-    for (int c = 0; c < C; c++) ch_sum[c] = p0[c] + p1[c];
-  }
   for (int g = 0; g < G; g++) {
-    float vv = 0.0f;
-    for (int c = 0; c < cg; c++) vv += ch_sum[g * cg + c];
-    float rsd = 1.0f / ctx->sqrtf_fn(vv * inv_g + 1e-5f);
+    float s = 0.0f, s2 = 0.0f;
+    for (int c = 0; c < cg; c++) { s += ch_sum[g * cg + c]; s2 += ch_sq[g * cg + c]; }
+    float mu = s * inv_g;
+    float vv = s2 * inv_g - mu * mu;
+    if (vv < 0.0f) vv = 0.0f;
+    float rsd = 1.0f / ctx->sqrtf_fn(vv + 1e-5f);
     for (int c = 0; c < cg; c++) {
       int ch = g * cg + c;
-      g_km_map.gn_sc[ch] = rsd * gw[ch];
-      g_km_map.gn_bi[ch] = gb[ch];
-      if (C == 16) {
-        g_km_map.gn_sc[16 + ch] = g_km_map.gn_sc[ch];
-        g_km_map.gn_bi[16 + ch] = g_km_map.gn_bi[ch];
-      }
+      g_km_map.gn_mu[ch] = mu; g_km_map.gn_sc[ch] = rsd * gw[ch]; g_km_map.gn_bi[ch] = gb[ch];
+      if (C == 16) { g_km_map.gn_mu[16 + ch] = mu; g_km_map.gn_sc[16 + ch] = g_km_map.gn_sc[ch]; g_km_map.gn_bi[16 + ch] = g_km_map.gn_bi[ch]; }
     }
   }
-
   ctx->finish(ctx->post(km_map_gn_pass3_worker, &j, 2, 0, 0, 0, -1));
 }
 
-/* 2xHVX NHWC im2col + HMX quantizer for conv1 (pure-HVX register path!), conv2 (C=32), conv3 (C=64) in VTCM */
 static void km_map_im2col_quant_worker(const DspJob *j, int worker, int half) {
   (void)worker;
   const int blk = j->band, slot = blk & 1;
@@ -1151,7 +434,6 @@ static void km_map_im2col_quant_worker(const DspJob *j, int worker, int half) {
   const V zero = Q6_V_vzero();
 
   if (in_c == 16) {
-    /* Pure-HVX register im2col + direct HMX quantizer (ZERO patch buffer, ZERO scalar code, ZERO divisions!) */
     const int oy = blk >> 1, ox_base = (blk & 1) << 5;
     const V *row0 = (oy > 0) ? (const V *)(in + (2 * oy - 1) * 128 * 16) : 0;
     const V *row1 = (const V *)(in + (2 * oy) * 128 * 16);
@@ -1211,7 +493,7 @@ static void km_map_im2col_quant_worker(const DspJob *j, int worker, int half) {
           d[0] = s[0]; d[1] = s[1]; d[2] = s[2];
         }
         ((V *)dst)[9] = zero;
-      } else { /* in_c == 64 */
+      } else {
         for (int ky = 0; ky < 3; ky++) {
           const V *s = (const V *)(in + ((iy0 + ky) * W + ix0) * 64);
           V *d = (V *)(dst + ky * 192);
@@ -1240,32 +522,31 @@ static void km_map_im2col_quant_worker(const DspJob *j, int worker, int half) {
   km_quant_rows_pad(patch, K_pad, K_pad, K_pad, g_km_map.engine + slot * kt * 16, g_km_map.step + slot * 32, r0, r1);
 }
 
-static void km_map_hmx_unpack_worker(const DspJob *j, int worker, int half) {
+static void km_map_hmx_unpack8_worker(const DspJob *j, int worker, int half) {
   (void)worker;
   const int blk = j->band, tslot = blk & 1;
   const int nt = g_km_map.nt, out_c = g_km_map.out_c;
-  const uint8_t *tbase = g_km_map.tiles + tslot * 2 * 6144;
+  const uint8_t *tbase = g_km_map.tiles + tslot * 2 * 4096;
   const uint8_t *wd = g_km_map.wd_vtcm;
   const V *step = g_km_map.step + tslot * 32;
   float *out = g_km_map.conv_out + blk * 32 * out_c;
   const int r0 = half * 16, r1 = r0 + 16;
   for (int n = 0; n < nt; n++) {
-    const uint8_t *tw = wd + n * 1024, *set = tbase + n * 6144;
+    const uint8_t *tw = wd + n * 1024, *set = tbase + n * 4096;
     for (int r = r0; r < r1; r++)
-      ((V *)(out + r * out_c))[n] = hmx_f32_unpack_row(set, tw, step[r], r, 2);
+      ((V *)(out + r * out_c))[n] = km_unpack_row8(set, tw, step[r], r);
   }
 }
 
 __attribute__((noinline, target("no-hvx")))
-static void km_map_conv_hmx(DspCtx *ctx, const float *in_nhwc, float *out_nhwc, const uint8_t *w_ddr,
-                            int in_c, int out_c, int H, int W) {
+static void km_map_conv_hmx8(DspCtx *ctx, const float *in_nhwc, float *out_nhwc, const uint8_t *w_ddr,
+                             int in_c, int out_c, int H, int W) {
   const int oH = H / 2, oW = W / 2, nblk = (oH * oW) / 32;
   const int K_pad = (in_c * 9 + 63) & ~63;
   const int kt = K_pad / 32, nt = out_c / 32;
-  const int plane = kt * 1024;
-  const int w_bytes = nt * (2 * plane + 1024);
+  const int w_bytes = nt * (kt * 1024 + 1024);
   dma_to_vtcm(w_ddr, g_km_map.w_vtcm, (uint32_t)w_bytes);
-  g_km_map.wd_vtcm = g_km_map.w_vtcm + nt * 2 * plane;
+  g_km_map.wd_vtcm = g_km_map.w_vtcm + nt * kt * 1024;
   g_km_map.in_c = in_c; g_km_map.out_c = out_c; g_km_map.H = H; g_km_map.W = W;
   g_km_map.oH = oH; g_km_map.oW = oW; g_km_map.K_pad = K_pad; g_km_map.kt = kt; g_km_map.nt = nt;
   g_km_map.conv_in = in_nhwc; g_km_map.conv_out = out_nhwc;
@@ -1278,35 +559,32 @@ static void km_map_conv_hmx(DspCtx *ctx, const float *in_nhwc, float *out_nhwc, 
     const int s = blk & 1;
     ctx->finish(prep_gid[s]);
     if (blk + 1 < nblk) {
-      /* Wait for previous unpack on slot s^1 before overwriting step[s^1] & engine[s^1] */
       DspJob jn = {0}; jn.band = blk + 1;
       prep_gid[s ^ 1] = ctx->post(km_map_im2col_quant_worker, &jn, 2, 0, 0, 0, unp_gid[s ^ 1]);
     }
     if (unp_gid[s] >= 0) ctx->finish(unp_gid[s]);
     for (int n = 0; n < nt; n++)
-      hmx_sums16(g_km_map.engine + s * kt * 16, g_km_map.w_vtcm + n * 2 * plane,
-                 g_km_map.tiles + (s * 2 + n) * 6144, g_km_map.wd_vtcm + n * 1024, (unsigned)kt * 2048u - 1u, plane);
+      hmx_sums8(g_km_map.engine + s * kt * 16, g_km_map.w_vtcm + n * kt * 1024,
+                g_km_map.tiles + (s * 2 + n) * 4096, g_km_map.wd_vtcm + n * 1024, (unsigned)kt * 2048u - 1u);
     __asm__ volatile("{ syncht }" ::: "memory");
     DspJob ju = {0}; ju.band = blk;
-    unp_gid[s] = ctx->post(km_map_hmx_unpack_worker, &ju, 2, 0, 0, 0, -1);
+    unp_gid[s] = ctx->post(km_map_hmx_unpack8_worker, &ju, 2, 0, 0, 0, -1);
   }
   if (unp_gid[0] >= 0) ctx->finish(unp_gid[0]);
   if (unp_gid[1] >= 0) ctx->finish(unp_gid[1]);
 }
 
-/* AvgPool4 on [16, 16, 64] NHWC in VTCM b1 -> [64, 4, 4] CHW in out_1024 */
 static void km_map_avgpool_worker(const DspJob *j, int worker, int cell) {
   (void)j; (void)worker;
   const int py = cell >> 2, px = cell & 3;
   const float *b1 = g_km_map.b1;
   V s0 = Q6_V_vzero(), s1 = Q6_V_vzero();
-  for (int dy = 0; dy < 4; dy++) {
+  for (int dy = 0; dy < 4; dy++)
     for (int dx = 0; dx < 4; dx++) {
       const V *p = (const V *)(b1 + ((py * 4 + dy) * 16 + (px * 4 + dx)) * 64);
       s0 = Q6_Vqf32_vadd_Vqf32Vsf(s0, p[0]);
       s1 = Q6_Vqf32_vadd_Vqf32Vsf(s1, p[1]);
     }
-  }
   float tmp[64] __attribute__((aligned(128)));
   ((V *)tmp)[0] = mulf(SF(s0), F(1.0f / 16.0f));
   ((V *)tmp)[1] = mulf(SF(s1), F(1.0f / 16.0f));
@@ -1335,15 +613,14 @@ static void km_map_encoder_run(DspCtx *ctx, float *state, const float *nav_map,
     return;
   }
 
-  /* 100% VTCM workspace (1926 KiB / 2048 KiB) */
   uint8_t *const vtcm = ctx->vtcm;
   g_km_map.b0          = (float *)(vtcm + 0);            /* 1024 KiB */
   g_km_map.b1          = (float *)(vtcm + 1024 * 1024);  /*  512 KiB */
-  g_km_map.w_vtcm      = vtcm + 1536 * 1024;             /*   96 KiB */
+  g_km_map.w_vtcm      = vtcm + 1536 * 1024;             /*   64 KiB */
   g_km_map.engine      = (V *)(vtcm + 1632 * 1024);      /*   72 KiB */
   g_km_map.step        = (V *)(vtcm + 1712 * 1024);      /*    8 KiB */
   g_km_map.patch       = (float *)(vtcm + 1728 * 1024);  /*  144 KiB */
-  g_km_map.tiles       = vtcm + 1888 * 1024;             /*   24 KiB */
+  g_km_map.tiles       = vtcm + 1888 * 1024;             /*   16 KiB */
   g_km_map.silu_vtcm   = (V *)(vtcm + 1920 * 1024);      /*  512 B */
   g_km_map.gn_partials = (float *)(vtcm + 1922 * 1024);  /*  512 B */
   dma_to_vtcm(silu_curve, g_km_map.silu_vtcm, 512);
@@ -1351,74 +628,956 @@ static void km_map_encoder_run(DspCtx *ctx, float *state, const float *nav_map,
   DspJob j0 = {0};
   ctx->finish(ctx->post(km_map_conv0_worker, &j0, 2, 0, 0, 0, -1));
   km_map_gn_silu_nhwc(ctx, g_km_map.b0, gn_params + 0,   gn_params + 16,  16, 128 * 128, 4);
-  km_map_conv_hmx(ctx, g_km_map.b0, g_km_map.b1, w1_hmx, 16, 32, 128, 128);
+  km_map_conv_hmx8(ctx, g_km_map.b0, g_km_map.b1, w1_hmx, 16, 32, 128, 128);
   km_map_gn_silu_nhwc(ctx, g_km_map.b1, gn_params + 32,  gn_params + 64,  32, 64 * 64,   8);
-  km_map_conv_hmx(ctx, g_km_map.b1, g_km_map.b0, w2_hmx, 32, 64, 64,  64);
+  km_map_conv_hmx8(ctx, g_km_map.b1, g_km_map.b0, w2_hmx, 32, 64, 64,  64);
   km_map_gn_silu_nhwc(ctx, g_km_map.b0, gn_params + 96,  gn_params + 160, 64, 32 * 32,   8);
-  km_map_conv_hmx(ctx, g_km_map.b0, g_km_map.b1, w3_hmx, 64, 64, 32,  32);
+  km_map_conv_hmx8(ctx, g_km_map.b0, g_km_map.b1, w3_hmx, 64, 64, 32,  32);
   km_map_gn_silu_nhwc(ctx, g_km_map.b1, gn_params + 224, gn_params + 288, 64, 16 * 16,   8);
 
   DspJob jp = {0};
   ctx->finish(ctx->post(km_map_avgpool_worker, &jp, 16, 0, 0, 0, -1));
-
   DspJob jsv = {0}; jsv.n = 1;
   ctx->finish(ctx->post(km_map_copy_worker, &jsv, 2, 0, 0, 0, -1));
   hdr[2] = 1;
 }
 """
 
-# ***** 4. 2xHVX Norms, State & Fused Glue Kernels (eliminates ALL 83 tinygrad E_/r_ kernels!) *****
-KM_GLUE_C = KM_COMMON_C + r"""
-static void km_ln_worker(const DspJob *j, int worker, int half) {
-  (void)worker;
-  const int rows = j->sites, dim = j->tiles, nv = dim / 32;
-  const int r0 = (rows == 1) ? 0 : (half * rows / 2);
-  const int r1 = (rows == 1) ? 1 : ((half + 1) * rows / 2);
-  const float *x = (const float *)j->x, *w = (const float *)j->p, *b = (const float *)j->q;
-  float *y = (float *)j->z;
-  const V inv_d = F(1.0f / (float)dim), eps = F(1e-5f);
-  const V *wv = (const V *)w, *bv = (const V *)b;
-  for (int r = r0; r < r1; r++) {
-    const V *xr = (const V *)(x + r * dim);
-    V *yr = (V *)(y + r * dim);
+# ***** 2. Fused Streaming 2xHVX + HMX Policy Engine + Inter-Frame prepare_next() *****
+KM_POLICY_C = KM_COMMON_C + r"""
+/* Matrix & Vector IDs matching KModel.__init__ exact staging table */
+enum {
+  M_VH_SE1 = 0, M_VH_SE2, M_VH_HEAD,
+  M_PP_M1_FC, M_PP_M1_PROJ, M_PP_M2_FC, M_PP_M2_PROJ, M_PP_FUSED,
+  M_PP_POSE_FC, M_PP_POSE_PROJ, M_PP_POSE_FIN,
+  M_TS_M1_FC, M_TS_M1_PROJ, M_TS_M2_FC, M_TS_M2_PROJ,
+  M_MAP_PROJ, M_NAV_FC0, M_NAV_FC1,
+  M_TS_DES0, M_TS_DES2, M_TS_TR0, M_TS_TR2, M_TS_AT0, M_TS_AT2, M_TS_NAV1, M_TS_NAV3,
+  M_TS_L0_QKV, M_TS_L0_PROJ, M_TS_L0_FC, M_TS_L0_MPROJ,
+  M_TS_L1_QKV, M_TS_L1_PROJ, M_TS_L1_FC, M_TS_L1_MPROJ,
+  M_TS_L2_QKV, M_TS_L2_PROJ, M_TS_L2_FC, M_TS_L2_MPROJ,
+  M_TS_L3_QKV, M_TS_L3_PROJ, M_TS_L3_FC, M_TS_L3_MPROJ,
+  M_TH_PLAN_FC, M_TH_PLAN_PROJ, M_TH_PLAN_FIN,
+  M_TH_LEAD_FC, M_TH_LEAD_PROJ, M_TH_LEAD_FIN,
+  M_TH_LPROB_FC, M_TH_LPROB_PROJ, M_TH_LPROB_FIN,
+  M_TH_DES_FC, M_TH_DES_PROJ, M_TH_DES_FIN,
+  M_TH_ACT_FC, M_TH_ACT_PROJ, M_TH_ACT_FIN,
+  M_PDH_CTX_KV, M_PDH_CIN0, M_PDH_CIN3,
+  M_PDH_L0_QKV, M_PDH_L0_PROJ, M_PDH_L0_FC, M_PDH_L0_MPROJ,
+  M_PDH_L1_QKV, M_PDH_L1_PROJ, M_PDH_L1_FC, M_PDH_L1_MPROJ,
+  M_PDH_L2_QKV, M_PDH_L2_PROJ, M_PDH_L2_FC, M_PDH_L2_MPROJ,
+  M_PDH_OUT_PROJ, M_PA_1, M_PA_3,
+  M_COUNT
+};
+
+enum {
+  V_GELU_ERF = 0, V_GELU_TANH, V_SILU,
+  V_PP_M1_W, V_PP_M1_B, V_PP_M2_W, V_PP_M2_B, V_PP_POSE_W, V_PP_POSE_B, V_PP_POSE_SC,
+  V_TS_M1_W, V_TS_M1_B, V_TS_M2_W, V_TS_M2_B,
+  V_TS_TPOS_H, V_TS_TPOS_L, V_TS_SPOS, V_TS_NAVN_W, V_TS_NAVN_B, V_TS_ACT_BIAS, V_TS_DESIRE_IDX,
+  V_TS_L0_BASE, /* 4 layers x 8 = 32 entries: AN_W, AN_B, QN_W, QN_B, KN_W, KN_B, MN_W, MN_B */
+  V_TH_BASE = V_TS_L0_BASE + 32, /* 5 heads x 2 = 10 entries: NW, NB */
+  V_TH_SC_PLAN = V_TH_BASE + 10, V_TH_SC_LEAD, V_TH_SC_ACT,
+  V_PDH_CTX_N, V_PDH_CTX_KN, V_PDH_MASK495, V_PDH_MEAN495, V_PDH_STD495, V_PDH_INVSTD495,
+  V_PDH_FREQS, V_PDH_CHUNK_POS, V_PDH_EXPAND1, V_PDH_CIN_N,
+  V_PDH_L0_BASE, /* 3 layers x 4 = 12 entries: AN, QN, KN, MN */
+  V_PDH_OUT_N = V_PDH_L0_BASE + 12, V_PA_NW, V_PA_NB, V_PA_GATE,
+  V_COUNT
+};
+
+typedef struct {
+  uint32_t w_off, sz_off;
+  uint16_t n_chunks, in_f, pad_in, out_f, pad_out, planes;
+} KmMatDesc;
+
+typedef struct {
+  KmMatDesc mats[M_COUNT];
+  uint32_t vecs[V_COUNT];
+} KmPolicyMeta;
+
+/* VTCM layout for km_policy_run & km_prepare_next_run (2048 KiB total):
+   0 .. 1024 KiB:     8 x 128 KiB weight DMA prefetch ring (PDH weights <= 4 slots -> 512..736K holds KmPdhCtxVtcm!)
+   1024 .. 2000 KiB:  shared compute region:
+                      - during kp_lin:  engine (1024..1152K) + step (1152..1168K) + tiles (1168..1264K)
+                      - during kp_attn: 4 x KmHeadBuf8 (4 * 244 KiB = 976 KiB, all HMX bufs 2048B aligned!)
+   2004 .. 2016 KiB:  sg[1024] (4 KiB)
+   2016 .. 2032 KiB:  act_bias[64, 64] (16 KiB, loaded once)
+   2032 .. 2036 KiB:  3 curves: gelu_erf, gelu_tanh, silu (1.5 KiB, loaded once) */
+enum {
+  KM_VTCM_PDH_CTX  = 512 * 1024,
+  KM_VTCM_LIN_ENG  = 1024 * 1024,
+  KM_VTCM_LIN_STEP = 1152 * 1024,
+  KM_VTCM_LIN_TILE = 1168 * 1024,
+  KM_VTCM_ATTN_HB  = 1024 * 1024,
+  KM_VTCM_SG       = 2004 * 1024,
+  KM_VTCM_ACT_BIAS = 2016 * 1024,
+  KM_VTCM_CURVES   = 2032 * 1024,
+  KM_LIN_RING      = 16,
+};
+
+static volatile int g_kp_busy[KM_LIN_RING] __attribute__((aligned(64)));
+
+typedef struct {
+  DspDmaDesc dm[16] __attribute__((aligned(64)));
+  DspDmaDesc *tail;
+  int mat_id, queued, n_chunks;
+  uint32_t byte_off;
+} KmPref;
+
+static struct {
+  const float *in, *add_src, *scale_vec, *norm_w, *norm_b;
+  float *out;
+  const V *curve, *norm_curve;
+  V *engine, *step;
+  uint8_t *tiles;
+  int brows, nblk, in_f, pad_in, out_f, pad_out, planes, act, add_mode, has_scale, norm_mode;
+} g_kp_lin;
+
+static inline V kp_lin_norm_row(const float *ra, int nv, int norm_mode, const V *nw, const V *nb, const Curve *cv, V *out_v) {
+  const V absm = Q6_V_vsplat_R(0x7fffffff);
+  V peak = F(1e-12f);
+  if (norm_mode == 1) {
+    const V inv_d = F(1.0f / (float)(nv * 32)), eps = F(1e-5f);
     V s = Q6_V_vzero();
-    for (int i = 0; i < nv; i++) s = Q6_Vqf32_vadd_Vqf32Vsf(s, xr[i]);
+    for (int k = 0; k < nv; k++) { V x = ((const HVX_UVector *)ra)[k]; out_v[k] = x; s = Q6_Vqf32_vadd_Vqf32Vsf(s, x); }
     V mu = mulf(km_hsum_vec(SF(s)), inv_d);
     V vv = Q6_V_vzero();
-    for (int i = 0; i < nv; i++) {
-      V d = subf(xr[i], mu);
-      vv = Q6_Vqf32_vadd_Vqf32Vqf32(vv, Q6_Vqf32_vmpy_VsfVsf(d, d));
-    }
+    for (int k = 0; k < nv; k++) { V d = subf(out_v[k], mu); out_v[k] = d; vv = Q6_Vqf32_vadd_Vqf32Vqf32(vv, Q6_Vqf32_vmpy_VsfVsf(d, d)); }
     V rsd = roots_vec(maddf(km_hsum_vec(SF(vv)), inv_d, eps));
-    for (int i = 0; i < nv; i++) yr[i] = maddf(mulf(subf(xr[i], mu), rsd), wv[i], bv[i]);
-  }
-}
-
-static void km_rms_worker(const DspJob *j, int worker, int half) {
-  (void)worker;
-  const int rows = j->sites, dim = j->tiles, nv = dim / 32;
-  const int r0 = (rows == 1) ? 0 : (half * rows / 2);
-  const int r1 = (rows == 1) ? 1 : ((half + 1) * rows / 2);
-  const float *x = (const float *)j->x, *w = (const float *)j->p;
-  float *y = (float *)j->z;
-  const V inv_d = F(1.0f / (float)dim), eps = F(1e-5f);
-  const V *wv = (const V *)w;
-  for (int r = r0; r < r1; r++) {
-    const V *xr = (const V *)(x + r * dim);
-    V *yr = (V *)(y + r * dim);
+    for (int k = 0; k < nv; k++) { V y = maddf(mulf(out_v[k], rsd), nw[k], nb[k]); out_v[k] = y; peak = Q6_Vw_vmax_VwVw(peak, Q6_V_vand_VV(y, absm)); }
+  } else if (norm_mode == 2 || norm_mode == 4) {
+    const V inv_d = F(1.0f / (float)(nv * 32)), eps = F(1e-5f);
     V vv = Q6_V_vzero();
-    for (int i = 0; i < nv; i++) vv = Q6_Vqf32_vadd_Vqf32Vqf32(vv, Q6_Vqf32_vmpy_VsfVsf(xr[i], xr[i]));
+    for (int k = 0; k < nv; k++) { V x = ((const HVX_UVector *)ra)[k]; out_v[k] = x; vv = Q6_Vqf32_vadd_Vqf32Vqf32(vv, Q6_Vqf32_vmpy_VsfVsf(x, x)); }
     V rsd = roots_vec(maddf(km_hsum_vec(SF(vv)), inv_d, eps));
-    for (int i = 0; i < nv; i++) yr[i] = mulf(mulf(xr[i], rsd), wv[i]);
+    for (int k = 0; k < nv; k++) {
+      V y = mulf(mulf(out_v[k], rsd), nw[k]);
+      if (norm_mode == 4) y = subf(POSITIVE_V(y), eval_curve(ABS_V(y), cv));
+      out_v[k] = y; peak = Q6_Vw_vmax_VwVw(peak, Q6_V_vand_VV(y, absm));
+    }
+  } else {
+    /* norm_mode == 3: SwiGLU(a, b) where a = ra[0..nv-1], b = ra[nv..2*nv-1] */
+    for (int k = 0; k < nv; k++) {
+      V a = ((const HVX_UVector *)ra)[k], b = ((const HVX_UVector *)ra)[nv + k];
+      V y = mulf(subf(POSITIVE_V(a), eval_curve(ABS_V(a), cv)), b);
+      out_v[k] = y; peak = Q6_Vw_vmax_VwVw(peak, Q6_V_vand_VV(y, absm));
+    }
+  }
+  return peak;
+}
+
+static void kp_lin_quant_worker(const DspJob *j, int worker, int i) {
+  (void)j; (void)worker;
+  const int b = i >> 1, half = i & 1;
+  const int rlen = g_kp_lin.brows - b * 32 < 32 ? g_kp_lin.brows - b * 32 : 32;
+  const int mid = ((rlen + 1) / 2 + 1) & ~1;
+  const int r0 = half ? mid : 0, r1 = half ? rlen : (mid < rlen ? mid : rlen);
+  if (r0 >= r1) return;
+  const int kt = g_kp_lin.pad_in / 32;
+  const int nm = g_kp_lin.norm_mode;
+  if (nm == 0) {
+    km_quant_rows_pad(g_kp_lin.in + b * 32 * g_kp_lin.in_f, g_kp_lin.in_f, g_kp_lin.in_f, g_kp_lin.pad_in,
+                      g_kp_lin.engine + b * kt * 16, g_kp_lin.step + b * 32, r0, r1);
+    return;
+  }
+  const int in_stride = (nm == 3) ? (g_kp_lin.in_f * 2) : g_kp_lin.in_f;
+  const float *base = g_kp_lin.in + b * 32 * in_stride;
+  const V *nw = (const V *)g_kp_lin.norm_w, *nb = (const V *)g_kp_lin.norm_b;
+  Curve cv;
+  if (nm == 3 || nm == 4) cv = curve_of(g_kp_lin.norm_curve);
+  V *eng = g_kp_lin.engine + b * kt * 16, *stp = g_kp_lin.step + b * 32;
+  const V sign = SIGN, magic = F(MAGIC);
+  V va[24], vb[24];
+  for (int r = r0; r < r1; r += 2) {
+    V pa = kp_lin_norm_row(base + r * in_stride, kt, nm, nw, nb, &cv, va);
+    V pb = (r + 1 < r1) ? kp_lin_norm_row(base + (r + 1) * in_stride, kt, nm, nw, nb, &cv, vb) : F(1e-12f);
+    for (int rot = 64; rot >= 4; rot >>= 1) {
+      pa = Q6_Vw_vmax_VwVw(pa, Q6_V_vror_VR(pa, rot));
+      pb = Q6_Vw_vmax_VwVw(pb, Q6_V_vror_VR(pb, rot));
+    }
+    stp[r] = mulf(pa, F(1.0f / 32767.0f));
+    if (r + 1 < r1) stp[r + 1] = mulf(pb, F(1.0f / 32767.0f));
+    const V ia = mulf(reciprocal_vec(pa), F(32767.0f)), ib = mulf(reciprocal_vec(pb), F(32767.0f));
+    for (int k = 0; k < kt; k++) {
+      V x = maddf(va[k], ia, magic), y = (r + 1 < r1) ? maddf(vb[k], ib, magic) : magic;
+      eng[k * 16 + r / 2] = Q6_V_vxor_VV(Q6_Vh_vshuffe_VhVh(y, x), sign);
+    }
   }
 }
 
-static void km_mean_cols_worker(const DspJob *j, int worker, int half) {
+static void kp_lin_unpack_worker(const DspJob *j, int worker, int job_i) {
   (void)worker;
-  const int rows = j->sites, nv = j->tiles;
-  const int v0 = half * (nv / 2), v1 = v0 + (nv / 2);
-  const V *x = (const V *)j->x;
-  V *out = (V *)j->z;
+  const int first = j->band, count = j->tiles, per = j->per, nblk = j->hidden, slot_base = j->n;
+  const uint8_t *words = (const uint8_t *)j->p;
+  const int brows = g_kp_lin.brows, out_f = g_kp_lin.out_f, pad_out = g_kp_lin.pad_out, planes = g_kp_lin.planes;
+  const int act = g_kp_lin.act, add_mode = g_kp_lin.add_mode, has_scale = g_kp_lin.has_scale;
+  const int full_out = (out_f == pad_out);
+  Curve cv;
+  if (act == 2) cv = curve_of(g_kp_lin.curve);
+
+  const int total_t = count * nblk;
+  const int t0 = job_i * per, t1 = (t0 + per < total_t) ? (t0 + per) : total_t;
+  for (int ti = t0; ti < t1; ti++) {
+    const int n = ti / nblk, b = ti % nblk;
+    const int col_tile = first + n, col0 = col_tile * 32;
+    const int rlen = brows - b * 32 < 32 ? brows - b * 32 : 32;
+    const int slot = (slot_base + ti) & (KM_LIN_RING - 1);
+    const uint8_t *set = g_kp_lin.tiles + slot * 6144;
+    const uint8_t *tw = words + n * 1024;
+    const V *step = g_kp_lin.step + b * 32;
+    const V sc = has_scale ? ((const HVX_UVector *)g_kp_lin.scale_vec)[col_tile] : F(1.0f);
+    for (int r = 0; r < rlen; r++) {
+      V y = (planes == 1) ? km_unpack_row8(set, tw, step[r], r) : hmx_f32_unpack_row(set, tw, step[r], r, 2);
+      if (act == 1) y = POSITIVE_V(y);
+      else if (act == 2) y = subf(POSITIVE_V(y), eval_curve(ABS_V(y), &cv));
+      if (has_scale && add_mode != 3) y = mulf(y, sc);
+      if (add_mode == 1) y = addf(y, *(const HVX_UVector *)(g_kp_lin.add_src + (b * 32 + r) * out_f + col0));
+      else if (add_mode == 3) y = maddf(y, sc, *(const HVX_UVector *)(g_kp_lin.add_src + (b * 32 + r) * out_f + col0));
+      if (full_out || col0 + 32 <= out_f) {
+        *(HVX_UVector *)(g_kp_lin.out + (b * 32 + r) * out_f + col0) = y;
+      } else {
+        float tmp[32] __attribute__((aligned(128)));
+        *(V *)tmp = y;
+        float *dst = g_kp_lin.out + (b * 32 + r) * out_f + col0;
+        for (int c = 0; col0 + c < out_f; c++) dst[c] = tmp[c];
+      }
+    }
+    dsp_store_release(&g_kp_busy[slot], 0);
+  }
+}
+
+__attribute__((noinline, target("no-hvx")))
+static void kp_prefetch(KmPref *pf, uint8_t *vtcm, const uint8_t *arena, const KmMatDesc *mats, int mat_id) {
+  enum { SLOT = 128 << 10, SLOTS = 8 };
+  if (pf->mat_id >= 0) {
+    for (int i = 0; i < pf->queued; i++) dma_wait(&pf->dm[i & 15]);
+    pf->mat_id = -1;
+  }
+  const KmMatDesc *m = &mats[mat_id];
+  const uint8_t *w_base = arena + m->w_off;
+  const uint32_t *w_sizes = (const uint32_t *)(arena + m->sz_off);
+  pf->mat_id = mat_id; pf->queued = 0; pf->tail = 0; pf->byte_off = 0; pf->n_chunks = m->n_chunks;
+  int lim = m->n_chunks < SLOTS ? m->n_chunks : SLOTS;
+  for (int i = 0; i < lim; i++) {
+    int qi = pf->queued++;
+    volatile DspDmaDesc *d = &pf->dm[qi & 15];
+    if (qi == 0) dma_start(d, w_base + pf->byte_off, vtcm + (qi & 7) * SLOT, w_sizes[qi]);
+    else dma_chain(pf->tail, d, w_base + pf->byte_off, vtcm + (qi & 7) * SLOT, w_sizes[qi]);
+    pf->byte_off += w_sizes[qi];
+    pf->tail = (DspDmaDesc *)d;
+  }
+}
+
+__attribute__((noinline, target("no-hvx")))
+static void kp_lin_ex(DspCtx *ctx, KmPref *pf, const uint8_t *arena, const KmMatDesc *mats,
+                      int mat_id, int next_id, const float *in, float *out, int rows,
+                      int act, const V *curve_vtcm, const float *add_src, const float *scale_vec, int add_mode,
+                      int norm_mode, const float *norm_w, const float *norm_b, const V *norm_curve) {
+  enum { SLOT = 128 << 10, SLOTS = 8 };
+  uint8_t *const vtcm = ctx->vtcm;
+  const KmMatDesc *m = &mats[mat_id];
+  const uint8_t *w_base = arena + m->w_off;
+  const uint32_t *w_sizes = (const uint32_t *)(arena + m->sz_off);
+  const int kt = m->pad_in / 32, nt = m->pad_out / 32, planes = m->planes;
+  const int per_chunk = SLOT / (kt * 1024 * planes + 1024);
+  const int nblk = (rows + 31) / 32;
+
+  V *const engine = (V *)(vtcm + KM_VTCM_LIN_ENG);
+  V *const step = (V *)(vtcm + KM_VTCM_LIN_STEP);
+  uint8_t *const tiles = vtcm + KM_VTCM_LIN_TILE;
+
+  if (pf->mat_id != mat_id) kp_prefetch(pf, vtcm, arena, mats, mat_id);
+
+  g_kp_lin.in = in; g_kp_lin.out = out; g_kp_lin.add_src = add_src; g_kp_lin.scale_vec = scale_vec;
+  g_kp_lin.norm_w = norm_w; g_kp_lin.norm_b = norm_b; g_kp_lin.norm_curve = norm_curve; g_kp_lin.norm_mode = norm_mode;
+  g_kp_lin.curve = curve_vtcm; g_kp_lin.engine = engine; g_kp_lin.step = step; g_kp_lin.tiles = tiles;
+  g_kp_lin.brows = rows; g_kp_lin.nblk = nblk;
+  g_kp_lin.in_f = m->in_f; g_kp_lin.pad_in = m->pad_in; g_kp_lin.out_f = m->out_f; g_kp_lin.pad_out = m->pad_out;
+  g_kp_lin.planes = planes; g_kp_lin.act = act; g_kp_lin.add_mode = add_mode; g_kp_lin.has_scale = (scale_vec != 0);
+
+  DspJob jq = {0};
+  const int q_jobs = (rows <= 2) ? 1 : (nblk * 2);
+  const int q_gid = ctx->post(kp_lin_quant_worker, &jq, q_jobs, 0, 0, 0, -1);
+  for (int i = 0; i < KM_LIN_RING; i++) g_kp_busy[i] = 0;
+  ctx->finish(q_gid);
+
+  const int per_job = (rows == 1) ? 8 : (rows <= 4 ? 4 : (nblk == 2 ? 2 : 1));
+  int chunk_gids[64];
+  int used = 0, total_issued = 0, c_idx = 0;
+
+  for (int first = 0; first < nt; first += per_chunk, c_idx++) {
+    const int count = nt - first < per_chunk ? nt - first : per_chunk;
+    dma_wait(&pf->dm[used & 15]);
+    const uint8_t *w_slot = vtcm + (used & 7) * SLOT;
+    const uint8_t *words = w_slot + count * kt * 1024 * planes;
+    const int total_t = count * nblk;
+    const int n_jobs = (total_t + per_job - 1) / per_job;
+    const int base = dsp_load_acquire(ctx->tiles_done);
+    DspJob ju = {0};
+    ju.p = words; ju.band = first; ju.tiles = count; ju.hidden = nblk; ju.per = per_job; ju.n = total_issued;
+    chunk_gids[c_idx] = ctx->post(kp_lin_unpack_worker, &ju, n_jobs, 1, base + 1, 1, -1);
+
+    int in_job = 0;
+    for (int n = 0; n < count; n++) {
+      for (int b = 0; b < nblk; b++) {
+        const int slot = total_issued & (KM_LIN_RING - 1);
+        while (dsp_load_acquire(&g_kp_busy[slot]) && !dsp_load_acquire(ctx->dead)) ctx->pause();
+        uint8_t *set = tiles + slot * 6144;
+        if (planes == 2) hmx_sums16(engine + b * kt * 16, w_slot + n * kt * 2048, set, words + n * 1024, (unsigned)kt * 2048u - 1u, kt * 1024);
+        else hmx_sums8(engine + b * kt * 16, w_slot + n * kt * 1024, set, words + n * 1024, (unsigned)kt * 2048u - 1u);
+        __asm__ volatile("{ syncht }" ::: "memory");
+        dsp_store_release(&g_kp_busy[slot], 1);
+        total_issued++; in_job++;
+        if (in_job == per_job || (n == count - 1 && b == nblk - 1)) {
+          dsp_add_release(ctx->tiles_done, 1);
+          in_job = 0;
+        }
+      }
+    }
+    used++;
+    if (pf->queued < pf->n_chunks) {
+      if (pf->queued >= SLOTS) ctx->finish(chunk_gids[pf->queued - SLOTS]);
+      int qi = pf->queued++;
+      volatile DspDmaDesc *d = &pf->dm[qi & 15];
+      dma_chain(pf->tail, d, w_base + pf->byte_off, vtcm + (qi & 7) * SLOT, w_sizes[qi]);
+      pf->byte_off += w_sizes[qi];
+      pf->tail = (DspDmaDesc *)d;
+    }
+  }
+  while (used < pf->queued) { dma_wait(&pf->dm[used & 15]); used++; }
+  for (int i = (c_idx > SLOTS ? c_idx - SLOTS : 0); i < c_idx; i++) ctx->finish(chunk_gids[i]);
+  pf->mat_id = -1;
+  if (next_id >= 0) kp_prefetch(pf, vtcm, arena, mats, next_id);
+}
+
+static inline void kp_lin(DspCtx *ctx, KmPref *pf, const uint8_t *arena, const KmMatDesc *mats,
+                          int mat_id, int next_id, const float *in, float *out, int rows,
+                          int act, const V *curve_vtcm, const float *add_src, const float *scale_vec, int add_mode) {
+  kp_lin_ex(ctx, pf, arena, mats, mat_id, next_id, in, out, rows, act, curve_vtcm, add_src, scale_vec, add_mode, 0, 0, 0, 0);
+}
+
+/* ***** 8-bit HVX K & V Packers + 3-Buffer Pipelined 8-bit HMX Attention (vtcm + 1024..2002 KiB!) ***** */
+static inline void kp_pack_k_tile_i8(const float *K_rows, int row_stride, int nrows,
+                                     int norm_mode, V nw0, V nw1, V nb0, V nb1,
+                                     uint8_t *w_tile, uint8_t *wd_tile) {
+  const V magic = F(MAGIC), lim = Q6_V_vsplat_R(127), nlim = Q6_V_vsplat_R(-127);
+  const V ones = Q6_Vb_vsplat_R(1), absm = Q6_V_vsplat_R(0x7fffffff), zero = Q6_V_vzero();
+  V a_b[16], b_tmp[16];
+  float scales[32] __attribute__((aligned(128)));
+
+  for (int r = 0; r < 16; r++) {
+    V q_lo = zero, q_hi = zero;
+    for (int p = 0; p < 2; p++) {
+      int c = r + p * 16;
+      if (c < nrows) {
+        const HVX_UVector *rp = (const HVX_UVector *)(K_rows + c * row_stride);
+        V v0 = rp[0], v1 = rp[1];
+        if (norm_mode == 1) km_ln64_2v(v0, v1, nw0, nw1, nb0, nb1, &v0, &v1);
+        else if (norm_mode == 2) km_rms64_2v(v0, v1, nw0, nw1, &v0, &v1);
+        V pa = Q6_Vw_vmax_VwVw(Q6_Vw_vmax_VwVw(Q6_V_vand_VV(v0, absm), Q6_V_vand_VV(v1, absm)), F(1e-12f));
+        for (int rot = 64; rot >= 4; rot >>= 1) pa = Q6_Vw_vmax_VwVw(pa, Q6_V_vror_VR(pa, rot));
+        V inv = mulf(reciprocal_vec(pa), F(127.0f));
+        float sb[32] __attribute__((aligned(128))); *(V *)sb = pa;
+        scales[c] = sb[0] * (1.0f / 127.0f) * 0.125f;
+        V i0 = Q6_Vw_vmax_VwVw(Q6_Vw_vmin_VwVw(Q6_Vw_vsub_VwVw(maddf(v0, inv, magic), magic), lim), nlim);
+        V i1 = Q6_Vw_vmax_VwVw(Q6_Vw_vmin_VwVw(Q6_Vw_vsub_VwVw(maddf(v1, inv, magic), magic), lim), nlim);
+        V q64 = Q6_Vh_vpacke_VwVw(i1, i0);
+        if (p == 0) q_lo = q64; else q_hi = q64;
+      } else {
+        scales[c] = 1e-12f;
+      }
+    }
+    a_b[r] = Q6_Vb_vpacke_VhVh(q_hi, q_lo);
+  }
+  V *a = a_b, *b = b_tmp;
+  for (int st = 0; st < 4; st++) {
+    for (int i = 0; i < 8; i++) {
+      VV w = Q6_W_vshuff_VVR(a[i + 8], a[i], -4);
+      b[2 * i] = Q6_V_lo_W(w); b[2 * i + 1] = Q6_V_hi_W(w);
+    }
+    V *t = a; a = b; b = t;
+  }
+  V *dst = (V *)w_tile;
+  V ssum = zero;
+  for (int k = 0; k < 8; k++) {
+    V u = a[k + 8], v = a[k];
+    V lo = Q6_V_valign_VVR(u, Q6_V_vror_VR(v, 64), 64);
+    V hi = Q6_V_valign_VVR(Q6_V_vror_VR(u, 64), v, 64);
+    dst[2 * k] = lo; dst[2 * k + 1] = hi;
+    ssum = Q6_Vw_vadd_VwVw(ssum, Q6_Vw_vrmpy_VbVb(lo, ones));
+    ssum = Q6_Vw_vadd_VwVw(ssum, Q6_Vw_vrmpy_VbVb(hi, ones));
+  }
+  V *wd = (V *)wd_tile;
+  V m128 = Q6_Vw_vsub_VwVw(zero, Q6_Vw_vasl_VwR(ssum, 7));
+  wd[0] = Q6_V_vsplat_R(7 << 10);  wd[1] = Q6_Vw_vadd_VwVw(m128, Q6_V_vsplat_R(1 << 24));
+  wd[2] = Q6_V_vsplat_R(16 << 10); wd[3] = m128;
+  wd[4] = zero;                    wd[5] = zero;
+  wd[6] = *(const V *)scales;      wd[7] = zero;
+}
+
+static inline void kp_pack_v_slot_i8(const float *V_rows, int row_stride, int nrows,
+                                     uint8_t *dst_t0, uint8_t *dst_t1, float *slot_meta) {
+  const V absm = Q6_V_vsplat_R(0x7fffffff), magic = F(MAGIC);
+  const V lim = Q6_V_vsplat_R(127), nlim = Q6_V_vsplat_R(-127), ones = Q6_Vb_vsplat_R(1), zero = Q6_V_vzero();
+  V mxv = F(1e-12f);
+  for (int k = 0; k < nrows; k++) {
+    const HVX_UVector *rp = (const HVX_UVector *)(V_rows + k * row_stride);
+    mxv = Q6_Vw_vmax_VwVw(mxv, Q6_V_vand_VV(rp[0], absm));
+    mxv = Q6_Vw_vmax_VwVw(mxv, Q6_V_vand_VV(rp[1], absm));
+  }
+  for (int rot = 64; rot >= 4; rot >>= 1) mxv = Q6_Vw_vmax_VwVw(mxv, Q6_V_vror_VR(mxv, rot));
+  float mxb[32] __attribute__((aligned(128))); *(V *)mxb = mxv;
+  float sv = mxb[0] * (1.0f / 127.0f);
+  V inv = mulf(reciprocal_vec(mxv), F(127.0f));
+
+  V *t0 = (V *)dst_t0, *t1 = (V *)dst_t1;
+  V s0 = zero, s1 = zero;
+  for (int g = 0; g < 8; g++) {
+    V rb[4];
+    for (int u = 0; u < 4; u++) {
+      int k = g * 4 + u;
+      if (k < nrows) {
+        const HVX_UVector *rp = (const HVX_UVector *)(V_rows + k * row_stride);
+        V i0 = Q6_Vw_vmax_VwVw(Q6_Vw_vmin_VwVw(Q6_Vw_vsub_VwVw(maddf(rp[0], inv, magic), magic), lim), nlim);
+        V i1 = Q6_Vw_vmax_VwVw(Q6_Vw_vmin_VwVw(Q6_Vw_vsub_VwVw(maddf(rp[1], inv, magic), magic), lim), nlim);
+        V q64 = Q6_Vh_vpacke_VwVw(i1, i0);
+        rb[u] = Q6_Vb_vpacke_VhVh(q64, q64);
+      } else {
+        rb[u] = zero;
+      }
+    }
+    V p02 = Q6_V_lo_W(Q6_W_vshuff_VVR(rb[2], rb[0], -1));
+    V p13 = Q6_V_lo_W(Q6_W_vshuff_VVR(rb[3], rb[1], -1));
+    VV hw = Q6_W_vshuff_VVR(p13, p02, -1);
+    V h0 = Q6_V_lo_W(hw), h1 = Q6_V_hi_W(hw);
+    t0[g] = h0; t1[g] = h1;
+    s0 = Q6_Vw_vadd_VwVw(s0, Q6_Vw_vrmpy_VbVb(h0, ones));
+    s1 = Q6_Vw_vadd_VwVw(s1, Q6_Vw_vrmpy_VbVb(h1, ones));
+  }
+  V *mp = (V *)slot_meta;
+  mp[0] = s0; mp[1] = s1;
+  slot_meta[64] = sv;
+}
+
+static inline void kp_write_v_wd(uint8_t *v_wd, V s0, V s1) {
+  const V e0 = Q6_V_vsplat_R(7 << 10), e1 = Q6_V_vsplat_R(16 << 10), c24 = Q6_V_vsplat_R(1 << 24);
+  const V scv = F(1.0f), zv = Q6_V_vzero();
+  V sh[2] = {s0, s1};
+  for (int nt = 0; nt < 2; nt++) {
+    V *wd = (V *)(v_wd + nt * 1024);
+    V m128 = Q6_Vw_vsub_VwVw(zv, Q6_Vw_vasl_VwR(sh[nt], 7));
+    wd[0] = e0; wd[1] = Q6_Vw_vadd_VwVw(m128, c24);
+    wd[2] = e1; wd[3] = m128;
+    wd[4] = zv; wd[5] = zv;
+    wd[6] = scv; wd[7] = zv;
+  }
+}
+
+/* VTCM-resident PDH context shared across all 3 PDH layers (218 KiB in vtcm + 512..730 KiB, 2048B aligned!) */
+typedef struct {
+  uint8_t k_w[4][9 * 2048];       /*  73728 B (2048B aligned) */
+  uint8_t k_wd[4][9 * 1024];      /*  36864 B (2048B aligned) */
+  uint8_t v_w[4][2 * 12 * 1024];  /*  98304 B (2048B aligned: slots 0..8 fixed, 9..10 live per layer, 11 zero!) */
+  V       base_s0[4];             /*    512 B (sum of v_m[h][0..8].s0) */
+  V       base_s1[4];             /*    512 B (sum of v_m[h][0..8].s1) */
+  float   sv_base[4][16];         /*    256 B (sv for slots 0..8) */
+} KmPdhCtxVtcm; /* 210,176 B (205.25 KiB) in vtcm + 512..718 KiB! */
+
+/* Compact 8-bit HeadBuf (NO scores array!): 240 KiB x 4 = 960 KiB in vtcm + 1024..1984 KiB! */
+typedef struct {
+  uint8_t k_w[12 * 2048];          /*  24576 B (2048B aligned) */
+  uint8_t k_wd[12 * 1024];         /*  12288 B (2048B aligned) */
+  uint8_t v_w[2 * 12 * 1024];      /*  24576 B (2048B aligned, EVEN kt_v <= 12!) */
+  uint8_t v_wd[2 * 1024];          /*   2048 B (2048B aligned) */
+  float   live_vm[2 * 96];         /*    768 B */
+  float   sv_arr[32];              /*    128 B */
+  uint8_t _pad_meta[1152];         /*   1152 B -> 2048 B total */
+  V       q_eng[2 * 32];           /*   8192 B (2048B aligned) */
+  V       q_step[64];              /*   8192 B (2048B aligned) */
+  V       p_eng[2 * 12 * 16];      /*  49152 B (2048B aligned, EVEN kt_v <= 12!) */
+  V       p_step[64];              /*   8192 B (2048B aligned) */
+  uint8_t qk_tiles[2 * 11 * 4096]; /*  90112 B (2048B aligned) */
+  uint8_t pv_tiles[2 * 2 * 4096];  /*  16384 B (2048B aligned) */
+} KmHeadBuf8; /* 245760 B (240 KiB) x 4 = 960 KiB! */
+
+static struct {
+  float *state, *O;
+  const float *qkv, *qn_w, *qn_b, *kn_w, *kn_b, *act_bias;
+  KmHeadBuf8 *hb;
+  KmPdhCtxVtcm *pdh_ctx;
+  int slot, layer, mode; /* mode 0=TS tok_k (32 rows), mode 1=TS tok_live (32 rows), mode 2=PDH (33 rows) */
+} g_kp_attn;
+
+static inline void kp_norm_quant_q(const float *Q_base, int stride, int nrows,
+                                   int norm_mode, V nw0, V nw1, V nb0, V nb1, V *eng, V *step) {
+  const V sign = SIGN, magic = F(MAGIC), absm = Q6_V_vsplat_R(0x7fffffff), zero = Q6_V_vzero();
+  for (int r = 0; r < nrows; r += 2) {
+    const HVX_UVector *ra = (const HVX_UVector *)(Q_base + r * stride);
+    V a0 = ra[0], a1 = ra[1];
+    if (norm_mode == 1) km_ln64_2v(a0, a1, nw0, nw1, nb0, nb1, &a0, &a1);
+    else if (norm_mode == 2) km_rms64_2v(a0, a1, nw0, nw1, &a0, &a1);
+    V pa = Q6_Vw_vmax_VwVw(Q6_Vw_vmax_VwVw(Q6_V_vand_VV(a0, absm), Q6_V_vand_VV(a1, absm)), F(1e-12f));
+    for (int rot = 64; rot >= 4; rot >>= 1) pa = Q6_Vw_vmax_VwVw(pa, Q6_V_vror_VR(pa, rot));
+    step[r] = mulf(pa, F(1.0f / 32767.0f));
+    V ia = mulf(reciprocal_vec(pa), F(32767.0f));
+    V b0 = zero, b1 = zero, ib = zero;
+    if (r + 1 < nrows) {
+      const HVX_UVector *rb = (const HVX_UVector *)(Q_base + (r + 1) * stride);
+      b0 = rb[0]; b1 = rb[1];
+      if (norm_mode == 1) km_ln64_2v(b0, b1, nw0, nw1, nb0, nb1, &b0, &b1);
+      else if (norm_mode == 2) km_rms64_2v(b0, b1, nw0, nw1, &b0, &b1);
+      V pb = Q6_Vw_vmax_VwVw(Q6_Vw_vmax_VwVw(Q6_V_vand_VV(b0, absm), Q6_V_vand_VV(b1, absm)), F(1e-12f));
+      for (int rot = 64; rot >= 4; rot >>= 1) pb = Q6_Vw_vmax_VwVw(pb, Q6_V_vror_VR(pb, rot));
+      step[r + 1] = mulf(pb, F(1.0f / 32767.0f));
+      ib = mulf(reciprocal_vec(pb), F(32767.0f));
+    }
+    V xa0 = maddf(a0, ia, magic), yb0 = (r + 1 < nrows) ? maddf(b0, ib, magic) : magic;
+    V xa1 = maddf(a1, ia, magic), yb1 = (r + 1 < nrows) ? maddf(b1, ib, magic) : magic;
+    eng[0 * 16 + r / 2] = Q6_V_vxor_VV(Q6_Vh_vshuffe_VhVh(yb0, xa0), sign);
+    eng[1 * 16 + r / 2] = Q6_V_vxor_VV(Q6_Vh_vshuffe_VhVh(yb1, xa1), sign);
+  }
+}
+
+/* TS 32-token prep worker: cached K/V already arrived in b via hardware DMA! HVX only patches slot + packs live! */
+static void kp_ts_prep_worker(const DspJob *j, int worker, int task) {
+  (void)worker;
+  const int h = j->n, slot = g_kp_attn.slot, layer = g_kp_attn.layer, mode = g_kp_attn.mode;
+  KmHeadBuf8 *b = &g_kp_attn.hb[h & 3];
+  const float *qkv = g_kp_attn.qkv;
+  float *st = g_kp_attn.state;
+
+  uint8_t *kw_cache  = (uint8_t *)(st + KM_OFF_K_W)    + layer * 8 * 8 * 2048;
+  uint8_t *kwd_cache = (uint8_t *)(st + KM_OFF_K_WD)   + layer * 8 * 8 * 1024;
+  uint8_t *vw_cache  = (uint8_t *)(st + KM_OFF_V_W)    + (layer * 8 + h) * 2 * 8 * 1024;
+  float   *vm_cache  = st + KM_OFF_V_META              + (layer * 8 + h) * 8 * 96;
+  uint8_t *pkw       = (uint8_t *)(st + KM_OFF_PREP_KW)  + (layer * 8 + h) * 2048;
+  uint8_t *pkwd      = (uint8_t *)(st + KM_OFF_PREP_KWD) + (layer * 8 + h) * 1024;
+  uint8_t *pvw       = (uint8_t *)(st + KM_OFF_PREP_VW)  + (layer * 8 + h) * 2048;
+  float   *pvm       = st + KM_OFF_PREP_VM               + (layer * 8 + h) * 96;
+
+  if (task == 0) {
+    V qw0 = ((const HVX_UVector *)g_kp_attn.qn_w)[0], qw1 = ((const HVX_UVector *)g_kp_attn.qn_w)[1];
+    V qb0 = ((const HVX_UVector *)g_kp_attn.qn_b)[0], qb1 = ((const HVX_UVector *)g_kp_attn.qn_b)[1];
+    kp_norm_quant_q(qkv + h * 64, 1536, 32, 1, qw0, qw1, qb0, qb1, b->q_eng, b->q_step);
+    V kw0 = ((const HVX_UVector *)g_kp_attn.kn_w)[0], kw1 = ((const HVX_UVector *)g_kp_attn.kn_w)[1];
+    V kb0 = ((const HVX_UVector *)g_kp_attn.kn_b)[0], kb1 = ((const HVX_UVector *)g_kp_attn.kn_b)[1];
+    if (mode == 0) {
+      /* DMA already loaded slots 0..slot-1 into b->k_w/k_wd; pack tok_k at slot and stage into prep_kw/kwd! */
+      kp_pack_k_tile_i8(qkv + 512 + h * 64, 1536, 32, 1, kw0, kw1, kb0, kb1, b->k_w + slot * 2048, b->k_wd + slot * 1024);
+      km_copy_v(pkw, b->k_w + slot * 2048, 16);
+      km_copy_v(pkwd, b->k_wd + slot * 1024, 8);
+    } else {
+      /* DMA already loaded all 8 slots into b->k_w/k_wd; overwrite slot with pkw/pkwd (both VTCM & cache) + pack live at tile 8! */
+      km_copy_v(b->k_w + slot * 2048, pkw, 16);
+      km_copy_v(b->k_wd + slot * 1024, pkwd, 8);
+      km_copy_v(kw_cache + (h * 8 + slot) * 2048, pkw, 16);
+      km_copy_v(kwd_cache + (h * 8 + slot) * 1024, pkwd, 8);
+      kp_pack_k_tile_i8(qkv + 512 + h * 64, 1536, 32, 1, kw0, kw1, kb0, kb1, b->k_w + 8 * 2048, b->k_wd + 8 * 1024);
+    }
+  } else {
+    const int nt = (mode == 0) ? (slot + 1) : 9;
+    const int kt_v = EVEN(nt), v_plane = kt_v * 1024;
+    if (mode == 0) {
+      uint8_t *d0 = b->v_w + slot * 1024, *d1 = b->v_w + v_plane + slot * 1024;
+      kp_pack_v_slot_i8(qkv + 1024 + h * 64, 1536, 32, d0, d1, b->live_vm);
+      km_copy_v(pvw + 0, d0, 8); km_copy_v(pvw + 1024, d1, 8);
+      km_copy_v(pvm, b->live_vm, 3);
+      if (kt_v > nt) { km_zero_v(b->v_w + nt * 1024, 8); km_zero_v(b->v_w + v_plane + nt * 1024, 8); }
+      V s0 = ((const V *)b->live_vm)[0], s1 = ((const V *)b->live_vm)[1];
+      for (int s = 0; s < slot; s++) {
+        const V *sm = (const V *)(vm_cache + s * 96);
+        s0 = Q6_Vw_vadd_VwVw(s0, sm[0]); s1 = Q6_Vw_vadd_VwVw(s1, sm[1]);
+        b->sv_arr[s] = vm_cache[s * 96 + 64];
+      }
+      b->sv_arr[slot] = b->live_vm[64];
+      kp_write_v_wd(b->v_wd, s0, s1);
+    } else {
+      /* DMA already loaded vw_cache[h][0/1][0..7] into b->v_w; overwrite slot from pvw, pack live at slot 8, zero slot 9! */
+      km_copy_v(b->v_w + slot * 1024, pvw + 0, 8);
+      km_copy_v(b->v_w + v_plane + slot * 1024, pvw + 1024, 8);
+      km_copy_v(vw_cache + slot * 1024, pvw + 0, 8);
+      km_copy_v(vw_cache + 8192 + slot * 1024, pvw + 1024, 8);
+      km_copy_v(vm_cache + slot * 96, pvm, 3);
+      kp_pack_v_slot_i8(qkv + 1024 + h * 64, 1536, 32, b->v_w + 8 * 1024, b->v_w + v_plane + 8 * 1024, b->live_vm);
+      km_zero_v(b->v_w + 9 * 1024, 8); km_zero_v(b->v_w + v_plane + 9 * 1024, 8);
+      V s0 = ((const V *)b->live_vm)[0], s1 = ((const V *)b->live_vm)[1];
+      for (int s = 0; s < 8; s++) {
+        const V *sm = (const V *)(vm_cache + s * 96);
+        s0 = Q6_Vw_vadd_VwVw(s0, sm[0]); s1 = Q6_Vw_vadd_VwVw(s1, sm[1]);
+        b->sv_arr[s] = vm_cache[s * 96 + 64];
+      }
+      b->sv_arr[8] = b->live_vm[64];
+      kp_write_v_wd(b->v_wd, s0, s1);
+    }
+  }
+}
+
+/* Fused 2-row register-only TS softmax + P quantizer (ZERO scores buffer, ZERO km_quant_rows_pad, inv folded into p_step!) */
+static void kp_ts_soft_worker(const DspJob *j, int worker, int half) {
+  (void)worker;
+  const int h = j->n, mode = g_kp_attn.mode, nt = (mode == 0) ? (g_kp_attn.slot + 1) : 9;
+  const int kt_v = EVEN(nt);
+  const int r0 = half * 16, r1 = r0 + 16;
+  KmHeadBuf8 *b = &g_kp_attn.hb[h & 3];
+  const uint8_t *qkt = b->qk_tiles;
+  const V *qstep = b->q_step;
+  const float *ab = g_kp_attn.act_bias + (mode == 0 ? 0 : (32 * 64 + 32));
+  const V zero = Q6_V_vzero(), sign = SIGN, magic = F(MAGIC), z_eng = Q6_V_vxor_VV(Q6_Vh_vshuffe_VhVh(magic, magic), sign);
+  V va[10], vb[10];
+
+  for (int r = r0; r < r1; r += 2) {
+    const int r2 = r >> 1;
+    V sa = qstep[r], sb = qstep[r + 1];
+    V mxa = F(-1e30f), mxb = F(-1e30f);
+    for (int s = 0; s < nt - 1; s++) {
+      V xa, xb;
+      km_unpack_pair8(qkt + s * 4096, b->k_wd + s * 1024, sa, sb, r2, &xa, &xb);
+      va[s] = xa; vb[s] = xb;
+      mxa = Q6_Vsf_vmax_VsfVsf(mxa, xa); mxb = Q6_Vsf_vmax_VsfVsf(mxb, xb);
+    }
+    {
+      V xa, xb;
+      km_unpack_pair8(qkt + (nt - 1) * 4096, b->k_wd + (nt - 1) * 1024, sa, sb, r2, &xa, &xb);
+      xa = addf(xa, *(const HVX_UVector *)(ab + r * 64));
+      xb = addf(xb, *(const HVX_UVector *)(ab + (r + 1) * 64));
+      va[nt - 1] = xa; vb[nt - 1] = xb;
+      mxa = Q6_Vsf_vmax_VsfVsf(mxa, xa); mxb = Q6_Vsf_vmax_VsfVsf(mxb, xb);
+    }
+    mxa = km_hmax_vec(mxa); mxb = km_hmax_vec(mxb);
+    V suma = zero, sumb = zero, pa = F(1e-20f), pb = F(1e-20f);
+    for (int s = 0; s < nt; s++) {
+      V ea = km_expf(subf(va[s], mxa)), eb = km_expf(subf(vb[s], mxb));
+      suma = Q6_Vqf32_vadd_Vqf32Vsf(suma, ea); sumb = Q6_Vqf32_vadd_Vqf32Vsf(sumb, eb);
+      V sv = F(b->sv_arr[s]);
+      V wa = mulf(ea, sv), wb = mulf(eb, sv);
+      va[s] = wa; vb[s] = wb;
+      pa = Q6_Vsf_vmax_VsfVsf(pa, wa); pb = Q6_Vsf_vmax_VsfVsf(pb, wb);
+    }
+    V inv_sa = reciprocal_vec(km_hsum_vec(SF(suma))), inv_sb = reciprocal_vec(km_hsum_vec(SF(sumb)));
+    pa = km_hmax_vec(pa); pb = km_hmax_vec(pb);
+    b->p_step[r]     = mulf(mulf(pa, inv_sa), F(1.0f / 32767.0f));
+    b->p_step[r + 1] = mulf(mulf(pb, inv_sb), F(1.0f / 32767.0f));
+    V ia = mulf(reciprocal_vec(pa), F(32767.0f)), ib = mulf(reciprocal_vec(pb), F(32767.0f));
+    for (int s = 0; s < nt; s++)
+      b->p_eng[s * 16 + r2] = Q6_V_vxor_VV(Q6_Vh_vshuffe_VhVh(maddf(vb[s], ib, magic), maddf(va[s], ia, magic)), sign);
+    if (kt_v > nt) b->p_eng[nt * 16 + r2] = z_eng;
+  }
+}
+
+static void kp_ts_unpack_worker(const DspJob *j, int worker, int half) {
+  (void)worker;
+  const int h = j->n, r0 = half * 16, r1 = r0 + 16;
+  KmHeadBuf8 *b = &g_kp_attn.hb[h & 3];
+  for (int n = 0; n < 2; n++) {
+    const uint8_t *tw = b->v_wd + n * 1024, *set = b->pv_tiles + n * 4096;
+    for (int r = r0; r < r1; r += 2) {
+      V ya, yb;
+      km_unpack_pair8(set, tw, b->p_step[r], b->p_step[r + 1], r >> 1, &ya, &yb);
+      ((V *)(g_kp_attn.O + r * 512 + h * 64))[n] = ya;
+      ((V *)(g_kp_attn.O + (r + 1) * 512 + h * 64))[n] = yb;
+    }
+  }
+}
+
+__attribute__((noinline, target("no-hvx")))
+static void kp_ts_start_kv_dma(DspDmaDesc *dm, float *state, KmHeadBuf8 *b, int layer, int h, int n_slots, int v_plane) {
+  if (n_slots <= 0) return;
+  const uint8_t *kw  = (const uint8_t *)(state + KM_OFF_K_W)  + (layer * 8 + h) * 8 * 2048;
+  const uint8_t *kwd = (const uint8_t *)(state + KM_OFF_K_WD) + (layer * 8 + h) * 8 * 1024;
+  const uint8_t *vw  = (const uint8_t *)(state + KM_OFF_V_W)  + (layer * 8 + h) * 2 * 8 * 1024;
+  dma_start(&dm[0], kw,        b->k_w,            (uint32_t)(n_slots * 2048));
+  dma_chain(&dm[0], &dm[1], kwd,       b->k_wd,           (uint32_t)(n_slots * 1024));
+  dma_chain(&dm[1], &dm[2], vw,        b->v_w,            (uint32_t)(n_slots * 1024));
+  dma_chain(&dm[2], &dm[3], vw + 8192, b->v_w + v_plane,  (uint32_t)(n_slots * 1024));
+}
+
+__attribute__((noinline, target("no-hvx")))
+static void kp_ts_attn(DspCtx *ctx, KmPref *pf, const uint8_t *arena, const KmMatDesc *mats, int next_mat,
+                       float *state, const float *qkv, const float *qn_w, const float *qn_b,
+                       const float *kn_w, const float *kn_b, const float *act_bias, float *O, int layer, int mode) {
+  const int slot = ((const int32_t *)(state + KM_OFF_HDR))[0];
+  const int nt = (mode == 0) ? (slot + 1) : 9;
+  const int kt_v = EVEN(nt), v_plane = kt_v * 1024;
+  const int dma_slots = (mode == 0) ? slot : 8;
+  KmHeadBuf8 *hb = (KmHeadBuf8 *)(ctx->vtcm + KM_VTCM_ATTN_HB);
+  g_kp_attn.state = state; g_kp_attn.O = O; g_kp_attn.qkv = qkv;
+  g_kp_attn.qn_w = qn_w; g_kp_attn.qn_b = qn_b; g_kp_attn.kn_w = kn_w; g_kp_attn.kn_b = kn_b;
+  g_kp_attn.act_bias = act_bias; g_kp_attn.hb = hb; g_kp_attn.slot = slot; g_kp_attn.layer = layer; g_kp_attn.mode = mode;
+
+  /* Ensure any prior weight prefetch completed before using dm0 for KV cache DMA */
+  if (pf->mat_id >= 0) {
+    for (int i = 0; i < pf->queued; i++) dma_wait(&pf->dm[i & 15]);
+    pf->mat_id = -1;
+  }
+
+  DspDmaDesc kv_dm[4] __attribute__((aligned(64)));
+  int prep_gid[8], soft_gid[8], unp_gid[8];
+  for (int i = 0; i < 8; i++) prep_gid[i] = soft_gid[i] = unp_gid[i] = -1;
+
+  if (dma_slots > 0) { kp_ts_start_kv_dma(kv_dm, state, &hb[0], layer, 0, dma_slots, v_plane); dma_wait(&kv_dm[3]); }
+  { DspJob jp = {0}; jp.n = 0; prep_gid[0] = ctx->post(kp_ts_prep_worker, &jp, 2, 0, 0, 0, -1); }
+  if (dma_slots > 0) kp_ts_start_kv_dma(kv_dm, state, &hb[1], layer, 1, dma_slots, v_plane);
+  else if (next_mat >= 0) kp_prefetch(pf, ctx->vtcm, arena, mats, next_mat);
+
+  for (int h = 0; h < 8; h++) {
+    if (h + 1 < 8) {
+      if (dma_slots > 0) dma_wait(&kv_dm[3]);
+      { DspJob jn = {0}; jn.n = h + 1; prep_gid[h + 1] = ctx->post(kp_ts_prep_worker, &jn, 2, 0, 0, 0, -1); }
+      if (h + 2 < 8) {
+        if (h >= 2) ctx->finish(unp_gid[h - 2]);
+        if (dma_slots > 0) kp_ts_start_kv_dma(kv_dm, state, &hb[(h + 2) & 3], layer, h + 2, dma_slots, v_plane);
+      } else if (dma_slots > 0 && next_mat >= 0) {
+        /* Last head KV DMA finished! Overlap next linear layer (L.proj) prefetch with heads 6 & 7! */
+        kp_prefetch(pf, ctx->vtcm, arena, mats, next_mat);
+      }
+    }
+    ctx->finish(prep_gid[h]);
+    KmHeadBuf8 *b = &hb[h & 3];
+    for (int s = 0; s < nt; s++)
+      hmx_sums8(b->q_eng, b->k_w + s * 2048, b->qk_tiles + s * 4096, b->k_wd + s * 1024, 2 * 2048u - 1u);
+    __asm__ volatile("{ syncht }" ::: "memory");
+
+    { DspJob js = {0}; js.n = h; soft_gid[h] = ctx->post(kp_ts_soft_worker, &js, 2, 0, 0, 0, -1); }
+
+    if (h > 0) {
+      int g = h - 1;
+      ctx->finish(soft_gid[g]);
+      KmHeadBuf8 *bg = &hb[g & 3];
+      for (int n = 0; n < 2; n++)
+        hmx_sums8(bg->p_eng, bg->v_w + n * v_plane, bg->pv_tiles + n * 4096, bg->v_wd + n * 1024, (unsigned)kt_v * 2048u - 1u);
+      __asm__ volatile("{ syncht }" ::: "memory");
+      DspJob ju = {0}; ju.n = g;
+      unp_gid[g] = ctx->post(kp_ts_unpack_worker, &ju, 2, 0, 0, 0, -1);
+    }
+  }
+  ctx->finish(soft_gid[7]);
+  KmHeadBuf8 *b7 = &hb[7 & 3];
+  for (int n = 0; n < 2; n++)
+    hmx_sums8(b7->p_eng, b7->v_w + n * v_plane, b7->pv_tiles + n * 4096, b7->v_wd + n * 1024, (unsigned)kt_v * 2048u - 1u);
+  __asm__ volatile("{ syncht }" ::: "memory");
+  { DspJob ju7 = {0}; ju7.n = 7; unp_gid[7] = ctx->post(kp_ts_unpack_worker, &ju7, 2, 0, 0, 0, -1); }
+  for (int i = 4; i < 8; i++) ctx->finish(unp_gid[i]);
+}
+
+/* PDH ctx update (32 tokens): mode 0 = tok_k -> prep_pkw/pvw;
+   mode 1 = patch slot + pack live slot 8 into BOTH km_state AND VTCM-resident KmPdhCtxVtcm (DMA loaded slots 0..7!) */
+static void kp_pdh_ctx_worker(const DspJob *j, int worker, int h) {
+  (void)worker;
+  float *st = (float *)j->x;
+  const float *ctx_kv = (const float *)j->p, *kn = (const float *)j->q;
+  const int slot = j->n, mode = j->band;
+  V kw0 = ((const HVX_UVector *)kn)[0], kw1 = ((const HVX_UVector *)kn)[1], z = Q6_V_vzero();
+  uint8_t *skw  = (uint8_t *)(st + KM_OFF_PREP_PKW)  + h * 2048;
+  uint8_t *skwd = (uint8_t *)(st + KM_OFF_PREP_PKWD) + h * 1024;
+  uint8_t *svw  = (uint8_t *)(st + KM_OFF_PREP_PVW)  + h * 2048;
+  float   *svm  = st + KM_OFF_PREP_PVM               + h * 96;
+  if (mode == 0) {
+    kp_pack_k_tile_i8(ctx_kv + h * 64, 512, 32, 2, kw0, kw1, z, z, skw, skwd);
+    kp_pack_v_slot_i8(ctx_kv + 256 + h * 64, 512, 32, svw + 0, svw + 1024, svm);
+  } else {
+    KmPdhCtxVtcm *vc = (KmPdhCtxVtcm *)j->z;
+    uint8_t *pkw  = (uint8_t *)(st + KM_OFF_PDH_K_W)  + h * 9 * 2048;
+    uint8_t *pkwd = (uint8_t *)(st + KM_OFF_PDH_K_WD) + h * 9 * 1024;
+    uint8_t *pvw  = (uint8_t *)(st + KM_OFF_PDH_V_W)  + h * 2 * 9 * 1024;
+    float   *pvm  = st + KM_OFF_PDH_V_M               + h * 9 * 96;
+    /* Overwrite slot in both VTCM and km_state from prep_pkw/pvw */
+    km_copy_v(vc->k_w[h] + slot * 2048, skw, 16);
+    km_copy_v(vc->k_wd[h] + slot * 1024, skwd, 8);
+    km_copy_v(vc->v_w[h] + slot * 1024, svw + 0, 8);
+    km_copy_v(vc->v_w[h] + 12288 + slot * 1024, svw + 1024, 8);
+    km_copy_v(pkw + slot * 2048, skw, 16);
+    km_copy_v(pkwd + slot * 1024, skwd, 8);
+    km_copy_v(pvw + slot * 1024, svw + 0, 8);
+    km_copy_v(pvw + 9216 + slot * 1024, svw + 1024, 8);
+    km_copy_v(pvm + slot * 96, svm, 3);
+    /* Pack live slot 8 straight into VTCM + pvm[8] and zero slot 11! */
+    kp_pack_k_tile_i8(ctx_kv + h * 64, 512, 32, 2, kw0, kw1, z, z, vc->k_w[h] + 8 * 2048, vc->k_wd[h] + 8 * 1024);
+    kp_pack_v_slot_i8(ctx_kv + 256 + h * 64, 512, 32, vc->v_w[h] + 8 * 1024, vc->v_w[h] + 12288 + 8 * 1024, pvm + 8 * 96);
+    km_zero_v(vc->v_w[h] + 11 * 1024, 8); km_zero_v(vc->v_w[h] + 12288 + 11 * 1024, 8);
+    /* Pre-sum v_m[0..8] ONCE across all 3 PDH layers! */
+    V s0 = z, s1 = z;
+    for (int s = 0; s < 9; s++) {
+      const V *sm = (const V *)(pvm + s * 96);
+      s0 = Q6_Vw_vadd_VwVw(s0, sm[0]); s1 = Q6_Vw_vadd_VwVw(s1, sm[1]);
+      vc->sv_base[h][s] = pvm[s * 96 + 64];
+    }
+    vc->base_s0[h] = s0; vc->base_s1[h] = s1;
+  }
+}
+
+/* PDH 33-token 8-bit KV attention: ZERO copy of cached slots 0..8 (already in VTCM KmPdhCtxVtcm)! */
+static void kp_pdh_prep_worker(const DspJob *j, int worker, int task) {
+  (void)worker;
+  const int h = j->n;
+  KmHeadBuf8 *b = &g_kp_attn.hb[h & 3];
+  KmPdhCtxVtcm *vc = g_kp_attn.pdh_ctx;
+  const float *qkv = g_kp_attn.qkv;
+  const V z = Q6_V_vzero();
+  if (task == 0) {
+    V qw0 = ((const HVX_UVector *)g_kp_attn.qn_w)[0], qw1 = ((const HVX_UVector *)g_kp_attn.qn_w)[1];
+    kp_norm_quant_q(qkv + h * 64, 768, 32, 2, qw0, qw1, z, z, b->q_eng, b->q_step);
+    kp_norm_quant_q(qkv + 32 * 768 + h * 64, 768, 1, 2, qw0, qw1, z, z, b->q_eng + 32, b->q_step + 32);
+    V kw0 = ((const HVX_UVector *)g_kp_attn.kn_w)[0], kw1 = ((const HVX_UVector *)g_kp_attn.kn_w)[1];
+    kp_pack_k_tile_i8(qkv + 256 + h * 64, 768, 32, 2, kw0, kw1, z, z, b->k_w + 0 * 2048, b->k_wd + 0 * 1024);
+    kp_pack_k_tile_i8(qkv + 32 * 768 + 256 + h * 64, 768, 1, 2, kw0, kw1, z, z, b->k_w + 1 * 2048, b->k_wd + 1 * 1024);
+  } else {
+    kp_pack_v_slot_i8(qkv + 512 + h * 64, 768, 32, vc->v_w[h] + 9 * 1024, vc->v_w[h] + 12288 + 9 * 1024, b->live_vm);
+    kp_pack_v_slot_i8(qkv + 32 * 768 + 512 + h * 64, 768, 1, vc->v_w[h] + 10 * 1024, vc->v_w[h] + 12288 + 10 * 1024, b->live_vm + 96);
+    const V *m0 = (const V *)(b->live_vm), *m1 = (const V *)(b->live_vm + 96);
+    V s0 = Q6_Vw_vadd_VwVw(vc->base_s0[h], Q6_Vw_vadd_VwVw(m0[0], m1[0]));
+    V s1 = Q6_Vw_vadd_VwVw(vc->base_s1[h], Q6_Vw_vadd_VwVw(m0[1], m1[1]));
+    for (int s = 0; s < 9; s++) b->sv_arr[s] = vc->sv_base[h][s];
+    b->sv_arr[9] = b->live_vm[64]; b->sv_arr[10] = b->live_vm[96 + 64];
+    kp_write_v_wd(b->v_wd, s0, s1);
+  }
+}
+
+/* Fused 2-row register-only PDH softmax + P quantizer (ZERO scores buffer, ZERO km_quant_rows_pad!) */
+static void kp_pdh_soft_worker(const DspJob *j, int worker, int task) {
+  (void)worker;
+  const int h = j->n;
+  KmHeadBuf8 *b = &g_kp_attn.hb[h & 3];
+  const uint8_t *ckwd = g_kp_attn.pdh_ctx->k_wd[h];
+  float m10_arr[32] __attribute__((aligned(128)));
+  m10_arr[0] = 0.0f; for (int i = 1; i < 32; i++) m10_arr[i] = -1e30f;
+  const V mask10 = *(const V *)m10_arr, zero = Q6_V_vzero(), sign = SIGN, magic = F(MAGIC);
+  const V z_eng = Q6_V_vxor_VV(Q6_Vh_vshuffe_VhVh(magic, magic), sign);
+  V va[11], vb[11];
+
+  const int r0 = task * 16, r1 = r0 + 16;
+  for (int r = r0; r < r1; r += 2) {
+    const int r2 = r >> 1;
+    V sa = b->q_step[r], sb = b->q_step[r + 1];
+    V mxa = F(-1e30f), mxb = F(-1e30f);
+    for (int s = 0; s < 9; s++) {
+      V xa, xb;
+      km_unpack_pair8(b->qk_tiles + s * 4096, ckwd + s * 1024, sa, sb, r2, &xa, &xb);
+      va[s] = xa; vb[s] = xb;
+      mxa = Q6_Vsf_vmax_VsfVsf(mxa, xa); mxb = Q6_Vsf_vmax_VsfVsf(mxb, xb);
+    }
+    {
+      V xa, xb;
+      km_unpack_pair8(b->qk_tiles + 9 * 4096, b->k_wd + 0 * 1024, sa, sb, r2, &xa, &xb);
+      va[9] = xa; vb[9] = xb;
+      mxa = Q6_Vsf_vmax_VsfVsf(mxa, xa); mxb = Q6_Vsf_vmax_VsfVsf(mxb, xb);
+      km_unpack_pair8(b->qk_tiles + 10 * 4096, b->k_wd + 1 * 1024, sa, sb, r2, &xa, &xb);
+      xa = addf(xa, mask10); xb = addf(xb, mask10);
+      va[10] = xa; vb[10] = xb;
+      mxa = Q6_Vsf_vmax_VsfVsf(mxa, xa); mxb = Q6_Vsf_vmax_VsfVsf(mxb, xb);
+    }
+    mxa = km_hmax_vec(mxa); mxb = km_hmax_vec(mxb);
+    V suma = zero, sumb = zero, pa = F(1e-20f), pb = F(1e-20f);
+    for (int s = 0; s < 11; s++) {
+      V ea = km_expf(subf(va[s], mxa)), eb = km_expf(subf(vb[s], mxb));
+      suma = Q6_Vqf32_vadd_Vqf32Vsf(suma, ea); sumb = Q6_Vqf32_vadd_Vqf32Vsf(sumb, eb);
+      V sv = F(b->sv_arr[s]);
+      V wa = mulf(ea, sv), wb = mulf(eb, sv);
+      va[s] = wa; vb[s] = wb;
+      pa = Q6_Vsf_vmax_VsfVsf(pa, wa); pb = Q6_Vsf_vmax_VsfVsf(pb, wb);
+    }
+    V inv_sa = reciprocal_vec(km_hsum_vec(SF(suma))), inv_sb = reciprocal_vec(km_hsum_vec(SF(sumb)));
+    pa = km_hmax_vec(pa); pb = km_hmax_vec(pb);
+    b->p_step[r]     = mulf(mulf(pa, inv_sa), F(1.0f / 32767.0f));
+    b->p_step[r + 1] = mulf(mulf(pb, inv_sb), F(1.0f / 32767.0f));
+    V ia = mulf(reciprocal_vec(pa), F(32767.0f)), ib = mulf(reciprocal_vec(pb), F(32767.0f));
+    for (int s = 0; s < 11; s++)
+      b->p_eng[s * 16 + r2] = Q6_V_vxor_VV(Q6_Vh_vshuffe_VhVh(maddf(vb[s], ib, magic), maddf(va[s], ia, magic)), sign);
+    b->p_eng[11 * 16 + r2] = z_eng;
+  }
+  if (task == 1) {
+    const uint8_t *qkt1 = b->qk_tiles + 11 * 4096;
+    V sa = b->q_step[32], mxa = F(-1e30f);
+    for (int s = 0; s < 9; s++) { V xa = km_unpack_row8(qkt1 + s * 4096, ckwd + s * 1024, sa, 0); va[s] = xa; mxa = Q6_Vsf_vmax_VsfVsf(mxa, xa); }
+    { V xa = km_unpack_row8(qkt1 + 9 * 4096, b->k_wd + 0 * 1024, sa, 0); va[9] = xa; mxa = Q6_Vsf_vmax_VsfVsf(mxa, xa); }
+    { V xa = addf(km_unpack_row8(qkt1 + 10 * 4096, b->k_wd + 1 * 1024, sa, 0), mask10); va[10] = xa; mxa = Q6_Vsf_vmax_VsfVsf(mxa, xa); }
+    mxa = km_hmax_vec(mxa);
+    V suma = zero, pa = F(1e-20f);
+    for (int s = 0; s < 11; s++) {
+      V ea = km_expf(subf(va[s], mxa));
+      suma = Q6_Vqf32_vadd_Vqf32Vsf(suma, ea);
+      V wa = mulf(ea, F(b->sv_arr[s]));
+      va[s] = wa; pa = Q6_Vsf_vmax_VsfVsf(pa, wa);
+    }
+    V inv_sa = reciprocal_vec(km_hsum_vec(SF(suma)));
+    pa = km_hmax_vec(pa);
+    b->p_step[32] = mulf(mulf(pa, inv_sa), F(1.0f / 32767.0f));
+    V ia = mulf(reciprocal_vec(pa), F(32767.0f));
+    V *pe1 = b->p_eng + 12 * 16;
+    for (int s = 0; s < 11; s++) pe1[s * 16] = Q6_V_vxor_VV(Q6_Vh_vshuffe_VhVh(magic, maddf(va[s], ia, magic)), sign);
+    pe1[11 * 16] = z_eng;
+  }
+}
+
+static void kp_pdh_unpack_worker(const DspJob *j, int worker, int task) {
+  (void)worker;
+  const int h = j->n, r0 = task * 16, r1 = r0 + 16;
+  KmHeadBuf8 *b = &g_kp_attn.hb[h & 3];
+  for (int n = 0; n < 2; n++) {
+    const uint8_t *tw = b->v_wd + n * 1024, *set = b->pv_tiles + n * 4096;
+    for (int r = r0; r < r1; r += 2) {
+      V ya, yb;
+      km_unpack_pair8(set, tw, b->p_step[r], b->p_step[r + 1], r >> 1, &ya, &yb);
+      ((V *)(g_kp_attn.O + r * 256 + h * 64))[n] = ya;
+      ((V *)(g_kp_attn.O + (r + 1) * 256 + h * 64))[n] = yb;
+    }
+    if (task == 1)
+      ((V *)(g_kp_attn.O + 32 * 256 + h * 64))[n] = km_unpack_row8(b->pv_tiles + (2 + n) * 4096, tw, b->p_step[32], 0);
+  }
+}
+
+__attribute__((noinline, target("no-hvx")))
+static void kp_pdh_attn(DspCtx *ctx, KmPref *pf, const uint8_t *arena, const KmMatDesc *mats, int next_mat,
+                        const float *state, const float *pqkv, const float *qn, const float *kn, float *O) {
+  KmHeadBuf8 *hb = (KmHeadBuf8 *)(ctx->vtcm + KM_VTCM_ATTN_HB);
+  KmPdhCtxVtcm *vc = (KmPdhCtxVtcm *)(ctx->vtcm + KM_VTCM_PDH_CTX);
+  g_kp_attn.state = (float *)state; g_kp_attn.O = O; g_kp_attn.qkv = pqkv;
+  g_kp_attn.qn_w = qn; g_kp_attn.kn_w = kn; g_kp_attn.hb = hb; g_kp_attn.pdh_ctx = vc; g_kp_attn.mode = 2;
+
+  if (next_mat >= 0 && pf->mat_id != next_mat) kp_prefetch(pf, ctx->vtcm, arena, mats, next_mat);
+
+  int prep_gid[4], soft_gid[4], unp_gid[4];
+  for (int i = 0; i < 4; i++) prep_gid[i] = soft_gid[i] = unp_gid[i] = -1;
+  { DspJob jp = {0}; jp.n = 0; prep_gid[0] = ctx->post(kp_pdh_prep_worker, &jp, 2, 0, 0, 0, -1); }
+
+  for (int h = 0; h < 4; h++) {
+    if (h + 1 < 4) { DspJob jn = {0}; jn.n = h + 1; prep_gid[h + 1] = ctx->post(kp_pdh_prep_worker, &jn, 2, 0, 0, 0, -1); }
+    ctx->finish(prep_gid[h]);
+    KmHeadBuf8 *b = &hb[h & 3];
+    for (int blk = 0; blk < 2; blk++) {
+      for (int s = 0; s < 9; s++)
+        hmx_sums8(b->q_eng + blk * 32, vc->k_w[h] + s * 2048, b->qk_tiles + (blk * 11 + s) * 4096, vc->k_wd[h] + s * 1024, 2 * 2048u - 1u);
+      hmx_sums8(b->q_eng + blk * 32, b->k_w + 0 * 2048, b->qk_tiles + (blk * 11 + 9) * 4096, b->k_wd + 0 * 1024, 2 * 2048u - 1u);
+      hmx_sums8(b->q_eng + blk * 32, b->k_w + 1 * 2048, b->qk_tiles + (blk * 11 + 10) * 4096, b->k_wd + 1 * 1024, 2 * 2048u - 1u);
+    }
+    __asm__ volatile("{ syncht }" ::: "memory");
+    { DspJob js = {0}; js.n = h; soft_gid[h] = ctx->post(kp_pdh_soft_worker, &js, 2, 0, 0, 0, -1); }
+    if (h > 0) {
+      int g = h - 1;
+      ctx->finish(soft_gid[g]);
+      KmHeadBuf8 *bg = &hb[g & 3];
+      for (int blk = 0; blk < 2; blk++)
+        for (int n = 0; n < 2; n++)
+          hmx_sums8(bg->p_eng + blk * 12 * 16, vc->v_w[g] + n * 12288, bg->pv_tiles + (blk * 2 + n) * 4096, bg->v_wd + n * 1024, 12u * 2048u - 1u);
+      __asm__ volatile("{ syncht }" ::: "memory");
+      DspJob ju = {0}; ju.n = g;
+      unp_gid[g] = ctx->post(kp_pdh_unpack_worker, &ju, 2, 0, 0, 0, -1);
+    }
+  }
+  ctx->finish(soft_gid[3]);
+  KmHeadBuf8 *b3 = &hb[3 & 3];
+  for (int blk = 0; blk < 2; blk++)
+    for (int n = 0; n < 2; n++)
+      hmx_sums8(b3->p_eng + blk * 12 * 16, vc->v_w[3] + n * 12288, b3->pv_tiles + (blk * 2 + n) * 4096, b3->v_wd + n * 1024, 12u * 2048u - 1u);
+  __asm__ volatile("{ syncht }" ::: "memory");
+  { DspJob ju3 = {0}; ju3.n = 3; unp_gid[3] = ctx->post(kp_pdh_unpack_worker, &ju3, 2, 0, 0, 0, -1); }
+  for (int i = 0; i < 4; i++) ctx->finish(unp_gid[i]);
+}
+
+/* ***** Inline 2xHVX Helpers called inside km_policy_run & km_prepare_next_run ***** */
+static void kp_mean_cols_worker(const DspJob *j, int worker, int half) {
+  (void)worker;
+  const int rows = j->sites, nv = j->tiles, v0 = half * (nv / 2), v1 = v0 + (nv / 2);
+  const V *x = (const V *)j->x; V *out = (V *)j->z;
   const V inv_r = F(1.0f / (float)rows);
   for (int v = v0; v < v1; v++) {
     V s = Q6_V_vzero();
@@ -1427,162 +1586,66 @@ static void km_mean_cols_worker(const DspJob *j, int worker, int half) {
   }
 }
 
-static void km_se_sig_worker(const DspJob *j, int worker, int half) {
+static void kp_se_sig_worker(const DspJob *j, int worker, int half) {
   (void)worker;
   const int v0 = half * 16, v1 = v0 + 16;
   const V *in = (const V *)j->x; V *out = (V *)j->z;
   for (int v = v0; v < v1; v++) out[v] = km_sigmoid_v(in[v]);
 }
 
-static void km_se_mul_gelu_worker(const DspJob *j, int worker, int half) {
+static void kp_se_mul_gelu_worker(const DspJob *j, int worker, int half) {
   (void)worker;
   const int r0 = half * 16, r1 = r0 + 16;
-  const V *fc = (const V *)j->x, *sg = (const V *)j->p;
-  V *out = (V *)j->z;
+  const V *fc = (const V *)j->x, *sg = (const V *)j->p; V *out = (V *)j->z;
   const Curve cv = curve_of((const V *)j->q);
   for (int r = r0; r < r1; r++) {
     const V *fr = fc + r * 32; V *or_ = out + r * 32;
-    for (int v = 0; v < 32; v++) {
-      V y = mulf(fr[v], sg[v]);
-      or_[v] = subf(POSITIVE_V(y), eval_curve(ABS_V(y), &cv));
-    }
+    for (int v = 0; v < 32; v++) { V y = mulf(fr[v], sg[v]); or_[v] = subf(POSITIVE_V(y), eval_curve(ABS_V(y), &cv)); }
   }
 }
 
-static void km_rect_worker(const DspJob *j, int worker, int half) {
+static void kp_tok32_worker(const DspJob *j, int worker, int half) {
   (void)worker;
-  const int nv = j->sites;
-  const int v0 = (nv <= 4) ? 0 : (half * nv / 2);
-  const int v1 = (nv <= 4) ? nv : ((half + 1) * nv / 2);
-  const V *src = (const V *)j->x; V *dst = (V *)j->z;
-  const Curve cv = curve_of((const V *)j->p);
-  for (int i = v0; i < v1; i++) dst[i] = subf(POSITIVE_V(src[i]), eval_curve(ABS_V(src[i]), &cv));
-}
-
-static void km_state_reset_worker(const DspJob *j, int worker, int i) {
-  (void)worker; (void)i;
-  float *state = (float *)j->x;
-  km_zero_v(state, 1315552 / 32);
-  uint8_t *kwd = (uint8_t *)(state + KM_OFF_K_WD);
-  for (int k = 0; k < 4 * 8 * 8; k++) {
-    int32_t *w0 = (int32_t *)(kwd + k * 1024), *w1 = w0 + 64, *w2 = w0 + 128;
-    float *sc = (float *)(w0 + 192), *bi = (float *)(w0 + 224);
-    for (int c = 0; c < 32; c++) {
-      w0[c] = 7 << 10; w0[32 + c] = 1 << 24;
-      w1[c] = 16 << 10; w1[32 + c] = 0;
-      w2[c] = 11 << 10; w2[32 + c] = 1 << 20;
-      sc[c] = 1e-12f; bi[c] = 0.0f;
-    }
-  }
-  uint8_t *pkwd = (uint8_t *)(state + KM_OFF_PDH_K_WD);
-  for (int k = 0; k < 4 * 9; k++) {
-    int32_t *w0 = (int32_t *)(pkwd + k * 1024), *w1 = w0 + 64, *w2 = w0 + 128;
-    float *sc = (float *)(w0 + 192), *bi = (float *)(w0 + 224);
-    for (int c = 0; c < 32; c++) {
-      w0[c] = 7 << 10; w0[32 + c] = 1 << 24;
-      w1[c] = 16 << 10; w1[32 + c] = 0;
-      w2[c] = 11 << 10; w2[32 + c] = 1 << 20;
-      sc[c] = 1e-12f; bi[c] = 0.0f;
-    }
-  }
-}
-
-static struct {
-  float *state, *hist_feat, *d_both, *mn_both, *tpos_k, *traffic_out, *action_t_out;
-  const float *feat, *map_feat, *nav_feat, *controls, *tpos_hist;
-  const int32_t *desire_idx;
-} g_km_st;
-
-static void km_state_step_worker(const DspJob *j, int worker, int task) {
-  (void)j; (void)worker;
-  float *state = g_km_st.state;
-  int32_t *hdr = (int32_t *)(state + KM_OFF_HDR);
-  int slot = hdr[0], fq_head = hdr[1];
-  int phys = (fq_head + 2 + 4 * slot) & 31;
-  float *fq = state + KM_OFF_FEAT;
-  if (task == 0) {
-    km_copy_v(g_km_st.hist_feat, fq + phys * 16384, 512);
-    km_copy_v(fq + fq_head * 16384, g_km_st.feat, 512);
-  } else {
-    float *mq = state + KM_OFF_MN;
-    km_copy_v(g_km_st.mn_both, mq + phys * 128, 4);
-    km_copy_v(g_km_st.mn_both + 128, g_km_st.map_feat, 2);
-    km_copy_v(g_km_st.mn_both + 192, g_km_st.nav_feat, 2);
-    km_copy_v(mq + fq_head * 128, g_km_st.mn_both + 128, 4);
-    km_copy_v(g_km_st.tpos_k, g_km_st.tpos_hist + slot * 512, 16);
-    g_km_st.traffic_out[0] = g_km_st.controls[8]; g_km_st.traffic_out[1] = g_km_st.controls[9];
-    g_km_st.action_t_out[0] = g_km_st.controls[10]; g_km_st.action_t_out[1] = g_km_st.controls[11];
-
-    float *dq = state + KM_OFF_DESIRE;
-    for (int i = 0; i < 131 * 8; i++) dq[i] = dq[i + 8];
-    for (int k = 0; k < 8; k++) dq[131 * 8 + k] = g_km_st.controls[k];
-    float d33[33 * 8];
-    for (int g = 0; g < 33; g++) {
-      for (int k = 0; k < 8; k++) {
-        float m = dq[(g * 4 + 0) * 8 + k];
-        for (int u = 1; u < 4; u++) { float v = dq[(g * 4 + u) * 8 + k]; if (v > m) m = v; }
-        d33[g * 8 + k] = m;
-      }
-    }
-    const int32_t *didx = g_km_st.desire_idx;
-    float *dk = g_km_st.d_both, *dl = g_km_st.d_both + 200;
-    for (int p = 0; p < 25; p++) {
-      int ik = didx[slot * 25 + p], il = didx[8 * 25 + p];
-      for (int k = 0; k < 8; k++) { dk[p * 8 + k] = d33[ik * 8 + k]; dl[p * 8 + k] = d33[il * 8 + k]; }
-    }
-    hdr[1] = (fq_head + 1) & 31;
-  }
-}
-
-static struct {
-  const float *hist_feat, *feat, *tpos_k, *tpos_live, *spos, *tr, *at, *d_emb, *mn_emb;
-  float *x_out;
-} g_km_tok;
-
-static void km_tok_build_worker(const DspJob *j, int worker, int half) {
-  (void)j; (void)worker;
-  const V *base_f = (const V *)(half == 0 ? g_km_tok.hist_feat : g_km_tok.feat);
-  const V *tpos   = (const V *)(half == 0 ? g_km_tok.tpos_k : g_km_tok.tpos_live);
-  const V *d_e    = (const V *)(g_km_tok.d_emb + half * 512);
-  const V *mn_e   = (const V *)(g_km_tok.mn_emb + half * 512);
-  const V *tr     = (const V *)g_km_tok.tr, *at = (const V *)g_km_tok.at, *spos = (const V *)g_km_tok.spos;
-  V *out = (V *)(g_km_tok.x_out + half * 32 * 512);
-  V add_v[16];
-  for (int v = 0; v < 16; v++) add_v[v] = addf(addf(tpos[v], d_e[v]), addf(addf(tr[v], at[v]), mn_e[v]));
-  for (int t = 0; t < 32; t++) {
+  const int t0 = half * 16, t1 = t0 + 16;
+  const V *base_f = (const V *)j->x, *spos = (const V *)j->p, *add_v = (const V *)j->q;
+  V *out = (V *)j->z;
+  for (int t = t0; t < t1; t++)
     for (int v = 0; v < 16; v++) out[t * 16 + v] = addf(addf(base_f[t * 16 + v], spos[t * 16 + v]), add_v[v]);
-  }
 }
 
-static void km_copy_last_worker(const DspJob *j, int worker, int i) {
+static void kp_sum5_v16_worker(const DspJob *j, int worker, int i) {
   (void)worker; (void)i;
-  km_copy_v(j->z, (const float *)j->x + 63 * 512, 16);
+  const V **ptrs = (const V **)j->p;
+  V *dst = (V *)j->z;
+  for (int v = 0; v < 16; v++)
+    dst[v] = addf(addf(ptrs[0][v], ptrs[1][v]), addf(addf(ptrs[2][v], ptrs[3][v]), ptrs[4][v]));
+}
+
+static void kp_copy_v_worker(const DspJob *j, int worker, int half) {
+  (void)worker;
+  const int nv = j->sites, v0 = (nv <= 16) ? 0 : (half * nv / 2), v1 = (nv <= 16) ? nv : ((half + 1) * nv / 2);
+  km_copy_v((V *)j->z + v0, (const V *)j->x + v0, v1 - v0);
 }
 
 static struct {
   const float *plan_init, *mean495, *inv_std495, *mask495, *freqs, *expand1;
   float *p0_out, *feat_out;
-} g_km_pe;
+} g_kp_pe;
 
-static void km_pdh_embed_worker(const DspJob *j, int worker, int half) {
-  (void)j; (void)worker;
-  if (half == 0) {
-    /* First compute p0[0..495] */
-    const float *pi = g_km_pe.plan_init, *mn = g_km_pe.mean495, *is = g_km_pe.inv_std495;
-    float *p0 = g_km_pe.p0_out;
-    for (int i = 0; i < 495; i++) p0[i] = (pi[i] - mn[i]) * is[i];
-  }
-}
-
-static void km_pdh_embed_rows_worker(const DspJob *j, int worker, int half) {
+static void kp_pdh_embed_worker(const DspJob *j, int worker, int half) {
   (void)j; (void)worker;
   const int r0 = half == 0 ? 0 : 17, r1 = half == 0 ? 17 : 33;
-  const float *p0 = g_km_pe.p0_out, *mk = g_km_pe.mask495, *fr = g_km_pe.freqs, *ex = g_km_pe.expand1;
+  const float *pi = g_kp_pe.plan_init, *mn = g_kp_pe.mean495, *is = g_kp_pe.inv_std495;
+  const float *mk = g_kp_pe.mask495, *fr = g_kp_pe.freqs, *ex = g_kp_pe.expand1;
+  float *p0 = g_kp_pe.p0_out;
   for (int r = r0; r < r1; r++) {
-    float *dst = g_km_pe.feat_out + r * 383;
+    float *dst = g_kp_pe.feat_out + r * 383;
     float ang[128] __attribute__((aligned(128)));
     for (int c = 0; c < 15; c++) {
-      float v = p0[r * 15 + c] * mk[r * 15 + c];
+      int idx = r * 15 + c;
+      float pv = (pi[idx] - mn[idx]) * is[idx];
+      p0[idx] = pv;
+      float v = pv * mk[idx];
       dst[c] = v;
       for (int f = 0; f < 8; f++) ang[c * 8 + f] = v * fr[f];
     }
@@ -1595,335 +1658,448 @@ static void km_pdh_embed_rows_worker(const DspJob *j, int worker, int half) {
   }
 }
 
-static void km_swiglu_worker(const DspJob *j, int worker, int half) {
-  (void)worker;
-  const int r0 = half == 0 ? 0 : 17, r1 = half == 0 ? 17 : 33;
-  const float *pfc = (const float *)j->x;
-  float *out = (float *)j->z;
-  const Curve cv = curve_of((const V *)j->p);
-  for (int r = r0; r < r1; r++) {
-    const V *a = (const V *)(pfc + r * 1536);
-    const V *b = (const V *)(pfc + r * 1536 + 768);
-    V *o = (V *)(out + r * 768);
-    for (int v = 0; v < 24; v++) {
-      V g = subf(POSITIVE_V(a[v]), eval_curve(ABS_V(a[v]), &cv));
-      o[v] = mulf(g, b[v]);
-    }
-  }
-}
-
 static struct {
   const float *p0, *delta, *mask495, *std495, *mean495, *pa_nw, *pa_nb;
   float *plan_495, *pa_ln;
-} g_km_pf;
+} g_kp_pf;
 
-static void km_pdh_finish_worker(const DspJob *j, int worker, int i) {
-  (void)j; (void)worker; (void)i;
+static void kp_pdh_finish_worker(const DspJob *j, int worker, int i) {
+  (void)worker; (void)i;
   float pn[495];
-  double sum = 0.0;
-  const float *p0 = g_km_pf.p0, *dl = g_km_pf.delta, *mk = g_km_pf.mask495;
-  const float *sd = g_km_pf.std495, *mn = g_km_pf.mean495;
-  float *p495 = g_km_pf.plan_495;
-  for (int r = 0; r < 33; r++) {
-    for (int c = 0; c < 15; c++) {
-      int idx = r * 15 + c;
-      float v = (p0[idx] + dl[r * 15 + c]) * mk[idx];
-      pn[idx] = v;
-      p495[idx] = v * sd[idx] + mn[idx];
-      sum += (double)v;
-    }
+  float sum = 0.0f;
+  const float *p0 = g_kp_pf.p0, *dl = g_kp_pf.delta, *mk = g_kp_pf.mask495;
+  const float *sd = g_kp_pf.std495, *mn = g_kp_pf.mean495;
+  float *p495 = g_kp_pf.plan_495;
+  for (int idx = 0; idx < 495; idx++) {
+    float v = (p0[idx] + dl[idx]) * mk[idx];
+    pn[idx] = v;
+    p495[idx] = v * sd[idx] + mn[idx];
+    sum += v;
   }
-  float mu = (float)(sum / 495.0);
-  double vv = 0.0;
-  for (int k = 0; k < 495; k++) { float d = pn[k] - mu; vv += (double)(d * d); }
-  float rsd = 1.0f / ((DspCtx *)j->p)->sqrtf_fn((float)(vv / 495.0) + 1e-5f);
-  const float *nw = g_km_pf.pa_nw, *nb = g_km_pf.pa_nb;
-  float *out = g_km_pf.pa_ln;
+  float mu = sum * (1.0f / 495.0f), vv = 0.0f;
+  for (int k = 0; k < 495; k++) { float d = pn[k] - mu; vv += d * d; }
+  float rsd = 1.0f / ((DspCtx *)j->p)->sqrtf_fn(vv * (1.0f / 495.0f) + 1e-5f);
+  const float *nw = g_kp_pf.pa_nw, *nb = g_kp_pf.pa_nb;
+  float *out = g_kp_pf.pa_ln;
   for (int k = 0; k < 495; k++) out[k] = (pn[k] - mu) * rsd * nw[k] + nb[k];
 }
 
-static struct {
-  const float *pp, *pose, *plan_495, *lead, *lead_prob, *desire_st, *action, *map_feat, *nav_feat;
-  float *state, *out;
-} g_km_pk;
+static void kp_state_reset_worker(const DspJob *j, int worker, int i) {
+  (void)worker; (void)i;
+  float *state = (float *)j->x;
+  km_zero_v(state, (KM_OFF_WORK) / 32);
+  uint8_t *kwd = (uint8_t *)(state + KM_OFF_K_WD);
+  for (int k = 0; k < 4 * 8 * 8; k++) {
+    int32_t *w0 = (int32_t *)(kwd + k * 1024), *w1 = w0 + 64;
+    float *sc = (float *)(w0 + 192), *bi = (float *)(w0 + 224);
+    for (int c = 0; c < 32; c++) { w0[c] = 7 << 10; w0[32 + c] = 1 << 24; w1[c] = 16 << 10; w1[32 + c] = 0; sc[c] = 1e-12f; bi[c] = 0.0f; }
+  }
+  uint8_t *pkwd = (uint8_t *)(state + KM_OFF_PDH_K_WD);
+  for (int k = 0; k < 4 * 9; k++) {
+    int32_t *w0 = (int32_t *)(pkwd + k * 1024), *w1 = w0 + 64;
+    float *sc = (float *)(w0 + 192), *bi = (float *)(w0 + 224);
+    for (int c = 0; c < 32; c++) { w0[c] = 7 << 10; w0[32 + c] = 1 << 24; w1[c] = 16 << 10; w1[32 + c] = 0; sc[c] = 1e-12f; bi[c] = 0.0f; }
+  }
+}
 
-static void km_pack_out_worker(const DspJob *j, int worker, int i) {
-  (void)j; (void)worker; (void)i;
-  float *o = g_km_pk.out;
+__attribute__((noinline, target("no-hvx")))
+static void kp_mlp_gelu(DspCtx *ctx, KmPref *pf, const uint8_t *arena, const KmPolicyMeta *meta,
+                        const V *gelu_t, float *x, float *tmp_h, int rows,
+                        int v_w, int v_b, int m_fc, int m_proj, int next_after) {
+  kp_lin_ex(ctx, pf, arena, meta->mats, m_fc, m_proj, x, tmp_h, rows, 2, gelu_t, 0, 0, 0,
+            1, (const float *)(arena + meta->vecs[v_w]), (const float *)(arena + meta->vecs[v_b]), 0);
+  kp_lin(ctx, pf, arena, meta->mats, m_proj, next_after, tmp_h, x, rows, 0, 0, x, 0, 1);
+}
+
+/* Shared 32-token tok_k runner (called by BOTH km_prepare_next_run AND km_policy_run fallback -> 100% bit-exact!) */
+__attribute__((noinline, target("no-hvx")))
+static void kp_run_tok_k(DspCtx *ctx, KmPref *pf, float *state, const uint8_t *arena, const KmPolicyMeta *meta,
+                         const V *gelu_t, const V *silu_c, const float *act_bias,
+                         const float *hist_feat, const float *hist_mn, const float *d_k, const float *tr_emb, const float *at_emb,
+                         int slot, int next_after_pdh, float *work) {
+  float *x      = work + 0;              /* 32 * 512 = 16384 */
+  float *qkv    = work + 16384;          /* 32 * 1536 = 49152 */
+  float *attn_o = work + 65536;          /* 32 * 512 = 16384 */
+  float *mh     = work + 98304;          /* 32 * 1024 = 32768 */
+  float *small  = work + 131072;
+  float *d_h = small, *d_e = small + 512, *mn_h = small + 1536, *mn_e = small + 2048, *add_v = small + 2560;
+
+  kp_lin(ctx, pf, arena, meta->mats, M_TS_DES0, M_TS_DES2, d_k, d_h, 1, 2, silu_c, 0, 0, 0);
+  kp_lin(ctx, pf, arena, meta->mats, M_TS_DES2, M_TS_NAV1, d_h, d_e, 1, 0, 0, 0, 0, 0);
+  kp_lin_ex(ctx, pf, arena, meta->mats, M_TS_NAV1, M_TS_NAV3, hist_mn, mn_h, 1, 2, silu_c, 0, 0, 0,
+            1, (const float *)(arena + meta->vecs[V_TS_NAVN_W]), (const float *)(arena + meta->vecs[V_TS_NAVN_B]), 0);
+  kp_lin(ctx, pf, arena, meta->mats, M_TS_NAV3, M_TS_L0_QKV, mn_h, mn_e, 1, 0, 0, 0, 0, 0);
+
+  const float *ptrs[5] = { (const float *)(arena + meta->vecs[V_TS_TPOS_H]) + slot * 512, d_e, tr_emb, at_emb, mn_e };
+  DspJob js = {0}; js.p = ptrs; js.z = add_v;
+  ctx->finish(ctx->post(kp_sum5_v16_worker, &js, 1, 0, 0, 0, -1));
+  DspJob jt = {0}; jt.x = (void *)hist_feat; jt.p = arena + meta->vecs[V_TS_SPOS]; jt.q = add_v; jt.z = x;
+  ctx->finish(ctx->post(kp_tok32_worker, &jt, 2, 0, 0, 0, -1));
+
+  for (int i = 0; i < 4; i++) {
+    int vb = V_TS_L0_BASE + i * 8, mb = M_TS_L0_QKV + i * 4;
+    int next_after = (i < 3) ? (mb + 4) : M_PDH_CTX_KV;
+    kp_lin_ex(ctx, pf, arena, meta->mats, mb + 0, -1, x, qkv, 32, 0, 0, 0, 0, 0,
+              1, (const float *)(arena + meta->vecs[vb + 0]), (const float *)(arena + meta->vecs[vb + 1]), 0);
+    kp_ts_attn(ctx, pf, arena, meta->mats, mb + 1, state, qkv,
+               (const float *)(arena + meta->vecs[vb + 2]), (const float *)(arena + meta->vecs[vb + 3]),
+               (const float *)(arena + meta->vecs[vb + 4]), (const float *)(arena + meta->vecs[vb + 5]),
+               act_bias, attn_o, i, 0);
+    kp_lin(ctx, pf, arena, meta->mats, mb + 1, mb + 2, attn_o, x, 32, 0, 0, x, 0, 1);
+    kp_lin_ex(ctx, pf, arena, meta->mats, mb + 2, mb + 3, x, mh, 32, 2, gelu_t, 0, 0, 0,
+              1, (const float *)(arena + meta->vecs[vb + 6]), (const float *)(arena + meta->vecs[vb + 7]), 0);
+    kp_lin(ctx, pf, arena, meta->mats, mb + 3, next_after, mh, x, 32, 0, 0, x, 0, 1);
+  }
+  /* PDH ctx_kv for tok_k (32 tokens) -> prep_pkw/pvw! */
+  kp_lin_ex(ctx, pf, arena, meta->mats, M_PDH_CTX_KV, next_after_pdh, x, qkv, 32, 0, 0, 0, 0, 0,
+            2, (const float *)(arena + meta->vecs[V_PDH_CTX_N]), 0, 0);
+  DspJob jc = {0}; jc.x = state; jc.p = qkv; jc.q = arena + meta->vecs[V_PDH_CTX_KN]; jc.n = slot; jc.band = 0;
+  ctx->finish(ctx->post(kp_pdh_ctx_worker, &jc, 4, 0, 0, 0, -1));
+}
+
+/* ***** Entry 1: Inter-frame prepare_next() (~2 ms background!) ***** */
+__attribute__((noinline, target("no-hvx")))
+static void km_prepare_next_run(DspCtx *ctx, float *state, const uint8_t *arena, const KmPolicyMeta *meta) {
+  int32_t *hdr = (int32_t *)(state + KM_OFF_HDR);
+  const int slot = hdr[0], fq_head = hdr[1];
+  const int phys = (fq_head + 2 + 4 * slot) & 31;
+  float *pctrl = state + KM_OFF_PREP_CTRL;
+  const float *last_tr = pctrl + 204, *last_at = pctrl + 206;
+
+  /* Load 3 curves + act_bias into VTCM once */
+  V *gelu_e = (V *)(ctx->vtcm + KM_VTCM_CURVES);
+  V *gelu_t = gelu_e + 4, *silu_c = gelu_e + 8;
+  float *act_bias = (float *)(ctx->vtcm + KM_VTCM_ACT_BIAS);
+  dma_to_vtcm(arena + meta->vecs[V_GELU_ERF], gelu_e, 512);
+  dma_to_vtcm(arena + meta->vecs[V_GELU_TANH], gelu_t, 512);
+  dma_to_vtcm(arena + meta->vecs[V_SILU], silu_c, 512);
+  dma_to_vtcm(arena + meta->vecs[V_TS_ACT_BIAS], act_bias, 64 * 64 * 4);
+
+  /* Predict d_k assuming next frame's desire == 0 (without mutating desire_q!) */
+  const float *dq = state + KM_OFF_DESIRE;
+  const int32_t *didx = (const int32_t *)(arena + meta->vecs[V_TS_DESIRE_IDX]);
+  float *work = state + KM_OFF_WORK;
+  float *d33 = work + 200000;
+  for (int g = 0; g < 33; g++) {
+    for (int k = 0; k < 8; k++) {
+      float m = -1e30f;
+      for (int u = 0; u < 4; u++) {
+        int idx = g * 4 + u;
+        float v = (idx < 131) ? dq[(idx + 1) * 8 + k] : 0.0f;
+        if (v > m) m = v;
+      }
+      d33[g * 8 + k] = m;
+    }
+  }
+  float *prep_dk = pctrl;
+  for (int p = 0; p < 25; p++) {
+    int ik = didx[slot * 25 + p];
+    for (int k = 0; k < 8; k++) prep_dk[p * 8 + k] = d33[ik * 8 + k];
+  }
+  pctrl[200] = last_tr[0]; pctrl[201] = last_tr[1];
+  pctrl[202] = last_at[0]; pctrl[203] = last_at[1];
+
+  KmPref pf; pf.mat_id = -1;
+  float *tr_h = work + 180000, *at_h = work + 180512;
+  float *tr_e = state + KM_OFF_PREP_TR, *at_e = state + KM_OFF_PREP_AT;
+  kp_lin(ctx, &pf, arena, meta->mats, M_TS_TR0, M_TS_TR2, pctrl + 200, tr_h, 1, 2, silu_c, 0, 0, 0);
+  kp_lin(ctx, &pf, arena, meta->mats, M_TS_TR2, M_TS_AT0, tr_h, tr_e, 1, 0, 0, 0, 0, 0);
+  kp_lin(ctx, &pf, arena, meta->mats, M_TS_AT0, M_TS_AT2, pctrl + 202, at_h, 1, 2, silu_c, 0, 0, 0);
+  kp_lin(ctx, &pf, arena, meta->mats, M_TS_AT2, M_TS_DES0, at_h, at_e, 1, 0, 0, 0, 0, 0);
+
+  kp_run_tok_k(ctx, &pf, state, arena, meta, gelu_t, silu_c, act_bias,
+               state + KM_OFF_FEAT + phys * 16384, state + KM_OFF_MN + phys * 128,
+               prep_dk, tr_e, at_e, slot, -1, work);
+  hdr[3] = 1; hdr[4] = slot; hdr[5] = fq_head;
+}
+
+/* ***** Entry 2: Single Fused Streaming Policy Run (~4.5 ms with prepare_next!) ***** */
+__attribute__((noinline, target("no-hvx")))
+static void km_policy_run(DspCtx *ctx, float *out_2196, float *state, const float *fc32, const float *hm_1024,
+                          const float *controls, const float *navigation, const uint8_t *arena, const KmPolicyMeta *meta) {
+  /* Load 3 curves + act_bias into VTCM once */
+  V *gelu_e = (V *)(ctx->vtcm + KM_VTCM_CURVES);
+  V *gelu_t = gelu_e + 4, *silu_c = gelu_e + 8;
+  float *act_bias = (float *)(ctx->vtcm + KM_VTCM_ACT_BIAS);
+  dma_to_vtcm(arena + meta->vecs[V_GELU_ERF], gelu_e, 512);
+  dma_to_vtcm(arena + meta->vecs[V_GELU_TANH], gelu_t, 512);
+  dma_to_vtcm(arena + meta->vecs[V_SILU], silu_c, 512);
+  dma_to_vtcm(arena + meta->vecs[V_TS_ACT_BIAS], act_bias, 64 * 64 * 4);
+
+  KmPref pf; pf.mat_id = -1;
+  float *work = state + KM_OFF_WORK; /* 262,144 f32 (1.0 MiB L2-hot workspace) */
+  /* Non-overlapping region assignments: kp_run_tok_k uses work[0..134144], strictly below hist_feat/feat/S! */
+  float *vh        = work + 0;       /* 32*1024 = 32768 (dead after step 1) */
+  float *vis       = work + 32768;   /* 32*512  = 16384 (dead after step 3) */
+  float *x         = work + 49152;   /* 32*512  = 16384 (tok_live, step 8+) */
+  float *qkv       = work + 65536;   /* 33*1536 = 50688 (reused for mh, pfc, ctx_kv) */
+  float *attn_o    = work + 116224;  /* 33*768  = 25344 (reused for cin) */
+  float *hist_feat = work + 158464;  /* 32*512  = 16384 (only used if !fast) */
+  float *feat      = work + 174848;  /* 32*512  = 16384 (live steps 3..8, safe from kp_run_tok_k!) */
+  float *S         = work + 191232;  /* ~70K floats for small 1D vectors & outputs */
+  float *se_mean   = S + 0;          /* 1024 */
+  float *se1       = S + 1024;       /* 64 */
+  float *se_logits = S + 1152;       /* 1024 */
+  float *pm        = S + 2176;       /* 512 */
+  float *px        = S + 2688;       /* 512 */
+  float *pp_fused  = S + 3200;       /* 928 */
+  float *pose      = S + 4224;       /* 32 */
+  float *map_feat  = S + 4352;       /* 64 */
+  float *nav_h     = S + 4480;       /* 64 */
+  float *nav_feat  = S + 4608;       /* 64 */
+  float *s_last    = S + 4736;       /* 512 */
+  float *plan_init = S + 5248;       /* 992 */
+  float *lead      = S + 6272;       /* 160 */
+  float *lead_prob = S + 6528;       /* 32 */
+  float *desire_st = S + 6656;       /* 32 */
+  float *action    = S + 6784;       /* 32 */
+  float *tr_emb_b  = S + 6912;       /* 512 */
+  float *at_emb_b  = S + 7424;       /* 512 */
+  float *d_emb     = S + 7936;       /* 512 */
+  float *mn_emb    = S + 8448;       /* 512 */
+  float *tmp_h     = S + 9984;       /* 1024 */
+  float *add_v     = S + 11008;      /* 512 */
+  float *hist_mn   = S + 11520;      /* 128 */
+  float *live_mn   = S + 11648;      /* 128 */
+  float *d_k       = S + 11776;      /* 256 */
+  float *d_live    = S + 12032;      /* 256 */
+  float *p0        = S + 12288;      /* 512 */
+  float *plan_495  = S + 12800;      /* 512 */
+  float *pa_ln     = S + 13312;      /* 512 */
+  float *feat_in   = S + 14080;      /* 33*384 = 12672 */
+  float *px_d      = S + 27648;      /* 33*256 = 8448 */
+  float *delta     = S + 36864;      /* 33*32  = 1056 */
+
+  /* 1. Vision head: SE + GeLU(erf) + head.fc -> vis[32, 512] */
+  kp_prefetch(&pf, ctx->vtcm, arena, meta->mats, M_VH_SE1);
+  { DspJob j = {0}; j.x = (void *)fc32; j.z = se_mean; j.sites = 32; j.tiles = 32; ctx->finish(ctx->post(kp_mean_cols_worker, &j, 2, 0, 0, 0, -1)); }
+  kp_lin(ctx, &pf, arena, meta->mats, M_VH_SE1, M_VH_SE2, se_mean, se1, 1, 1, 0, 0, 0, 0);
+  kp_lin(ctx, &pf, arena, meta->mats, M_VH_SE2, M_VH_HEAD, se1, se_logits, 1, 0, 0, 0, 0, 0);
+  {
+    void *sg = ctx->vtcm + KM_VTCM_SG;
+    DspJob j1 = {0}; j1.x = se_logits; j1.z = sg; ctx->finish(ctx->post(kp_se_sig_worker, &j1, 2, 0, 0, 0, -1));
+    DspJob j2 = {0}; j2.x = (void *)fc32; j2.p = sg; j2.q = gelu_e; j2.z = vh; ctx->finish(ctx->post(kp_se_mul_gelu_worker, &j2, 2, 0, 0, 0, -1));
+  }
+  kp_lin(ctx, &pf, arena, meta->mats, M_VH_HEAD, M_PP_M1_FC, vh, vis, 32, 0, 0, 0, 0, 0);
+
+  /* 2. Point policy -> pp_fused, pose */
+  { DspJob j = {0}; j.x = vis; j.z = pm; j.sites = 32; j.tiles = 16; ctx->finish(ctx->post(kp_mean_cols_worker, &j, 2, 0, 0, 0, -1)); }
+  { DspJob j = {0}; j.x = pm; j.z = px; j.sites = 16; ctx->finish(ctx->post(kp_copy_v_worker, &j, 1, 0, 0, 0, -1)); }
+  kp_mlp_gelu(ctx, &pf, arena, meta, gelu_t, px, tmp_h, 1, V_PP_M1_W, V_PP_M1_B, M_PP_M1_FC, M_PP_M1_PROJ, M_PP_M2_FC);
+  kp_mlp_gelu(ctx, &pf, arena, meta, gelu_t, px, tmp_h, 1, V_PP_M2_W, V_PP_M2_B, M_PP_M2_FC, M_PP_M2_PROJ, M_PP_FUSED);
+  kp_lin(ctx, &pf, arena, meta->mats, M_PP_FUSED, M_PP_POSE_FC, px, pp_fused, 1, 0, 0, 0, 0, 0);
+  { DspJob j = {0}; j.x = px; j.z = pm; j.sites = 16; ctx->finish(ctx->post(kp_copy_v_worker, &j, 1, 0, 0, 0, -1)); }
+  kp_mlp_gelu(ctx, &pf, arena, meta, gelu_t, pm, tmp_h, 1, V_PP_POSE_W, V_PP_POSE_B, M_PP_POSE_FC, M_PP_POSE_PROJ, M_PP_POSE_FIN);
+  kp_lin(ctx, &pf, arena, meta->mats, M_PP_POSE_FIN, M_TS_M1_FC, pm, pose, 1, 0, 0, 0, (const float *)(arena + meta->vecs[V_PP_POSE_SC]), 0);
+
+  /* 3. Spatial MLP1/MLP2 -> feat[32, 512] */
+  { DspJob j = {0}; j.x = vis; j.z = feat; j.sites = 512; ctx->finish(ctx->post(kp_copy_v_worker, &j, 2, 0, 0, 0, -1)); }
+  kp_mlp_gelu(ctx, &pf, arena, meta, gelu_t, feat, qkv, 32, V_TS_M1_W, V_TS_M1_B, M_TS_M1_FC, M_TS_M1_PROJ, M_TS_M2_FC);
+  kp_mlp_gelu(ctx, &pf, arena, meta, gelu_t, feat, qkv, 32, V_TS_M2_W, V_TS_M2_B, M_TS_M2_FC, M_TS_M2_PROJ, M_MAP_PROJ);
+
+  /* 4. Map projection & Navigation encoder (prefetch M_TS_DES0 for 99%+ fast-path hit!) */
+  kp_lin(ctx, &pf, arena, meta->mats, M_MAP_PROJ, M_NAV_FC0, hm_1024, map_feat, 1, 0, 0, 0, 0, 0);
+  kp_lin(ctx, &pf, arena, meta->mats, M_NAV_FC0, M_NAV_FC1, navigation, nav_h, 1, 2, silu_c, 0, 0, 0);
+  kp_lin(ctx, &pf, arena, meta->mats, M_NAV_FC1, M_TS_DES0, nav_h, nav_feat, 1, 0, 0, 0, 0, 0);
+
+  /* 5. State ring-buffer update + desire window + check prepare_next() fast-path match! */
+  int32_t *hdr = (int32_t *)(state + KM_OFF_HDR);
+  const int slot = hdr[0], fq_head = hdr[1];
+  const int phys = (fq_head + 2 + 4 * slot) & 31;
+  float *dq = state + KM_OFF_DESIRE;
+  for (int i = 0; i < 131 * 8; i++) dq[i] = dq[i + 8];
+  for (int k = 0; k < 8; k++) dq[131 * 8 + k] = controls[k];
+  float *d33 = S + 38000;
+  for (int g = 0; g < 33; g++) {
+    for (int k = 0; k < 8; k++) {
+      float m = dq[(g * 4 + 0) * 8 + k];
+      for (int u = 1; u < 4; u++) { float v = dq[(g * 4 + u) * 8 + k]; if (v > m) m = v; }
+      d33[g * 8 + k] = m;
+    }
+  }
+  const int32_t *didx = (const int32_t *)(arena + meta->vecs[V_TS_DESIRE_IDX]);
+  for (int p = 0; p < 25; p++) {
+    int ik = didx[slot * 25 + p], il = didx[8 * 25 + p];
+    for (int k = 0; k < 8; k++) { d_k[p * 8 + k] = d33[ik * 8 + k]; d_live[p * 8 + k] = d33[il * 8 + k]; }
+  }
+
+  float *pctrl = state + KM_OFF_PREP_CTRL;
+  int fast = (hdr[3] == 1 && hdr[4] == slot && hdr[5] == fq_head);
+  if (fast) {
+    if (controls[8] != pctrl[200] || controls[9] != pctrl[201] || controls[10] != pctrl[202] || controls[11] != pctrl[203]) fast = 0;
+    for (int i = 0; fast && i < 200; i++) if (d_k[i] != pctrl[i]) fast = 0;
+  }
+  hdr[3] = 0;
+  pctrl[204] = controls[8]; pctrl[205] = controls[9];
+  pctrl[206] = controls[10]; pctrl[207] = controls[11];
+
+  if (!fast) {
+    DspJob j1 = {0}; j1.x = state + KM_OFF_FEAT + phys * 16384; j1.z = hist_feat; j1.sites = 512;
+    ctx->finish(ctx->post(kp_copy_v_worker, &j1, 2, 0, 0, 0, -1));
+  }
+  {
+    DspJob j2 = {0}; j2.x = feat; j2.z = state + KM_OFF_FEAT + fq_head * 16384; j2.sites = 512;
+    ctx->finish(ctx->post(kp_copy_v_worker, &j2, 2, 0, 0, 0, -1));
+  }
+  for (int i = 0; i < 64; i++) { live_mn[i] = map_feat[i]; live_mn[64 + i] = nav_feat[i]; }
+  float *mq = state + KM_OFF_MN;
+  for (int i = 0; i < 128; i++) { hist_mn[i] = mq[phys * 128 + i]; mq[fq_head * 128 + i] = live_mn[i]; }
+  hdr[1] = (fq_head + 1) & 31;
+
+  /* 6 & 7. On fast hit, reuse prep tr_emb/at_emb & prep KV! On miss, run exact inline tok_k fallback! */
+  const float *tr_emb, *at_emb;
+  if (fast) {
+    tr_emb = state + KM_OFF_PREP_TR;
+    at_emb = state + KM_OFF_PREP_AT;
+  } else {
+    kp_lin(ctx, &pf, arena, meta->mats, M_TS_TR0, M_TS_TR2, controls + 8, tmp_h, 1, 2, silu_c, 0, 0, 0);
+    kp_lin(ctx, &pf, arena, meta->mats, M_TS_TR2, M_TS_AT0, tmp_h, tr_emb_b, 1, 0, 0, 0, 0, 0);
+    kp_lin(ctx, &pf, arena, meta->mats, M_TS_AT0, M_TS_AT2, controls + 10, tmp_h, 1, 2, silu_c, 0, 0, 0);
+    kp_lin(ctx, &pf, arena, meta->mats, M_TS_AT2, M_TS_DES0, tmp_h, at_emb_b, 1, 0, 0, 0, 0, 0);
+    tr_emb = tr_emb_b;
+    at_emb = at_emb_b;
+    kp_run_tok_k(ctx, &pf, state, arena, meta, gelu_t, silu_c, act_bias, hist_feat, hist_mn, d_k, tr_emb, at_emb, slot, M_TS_DES0, work);
+  }
+
+  /* 8. Live tokens (tok_live, ONLY 32 tokens!) through 4-layer streaming KV Temporal Transformer! */
+  kp_lin(ctx, &pf, arena, meta->mats, M_TS_DES0, M_TS_DES2, d_live, tmp_h, 1, 2, silu_c, 0, 0, 0);
+  kp_lin(ctx, &pf, arena, meta->mats, M_TS_DES2, M_TS_NAV1, tmp_h, d_emb, 1, 0, 0, 0, 0, 0);
+  kp_lin_ex(ctx, &pf, arena, meta->mats, M_TS_NAV1, M_TS_NAV3, live_mn, tmp_h, 1, 2, silu_c, 0, 0, 0,
+            1, (const float *)(arena + meta->vecs[V_TS_NAVN_W]), (const float *)(arena + meta->vecs[V_TS_NAVN_B]), 0);
+  kp_lin(ctx, &pf, arena, meta->mats, M_TS_NAV3, M_TS_L0_QKV, tmp_h, mn_emb, 1, 0, 0, 0, 0, 0);
+
+  const float *ptrs_l[5] = { (const float *)(arena + meta->vecs[V_TS_TPOS_L]), d_emb, tr_emb, at_emb, mn_emb };
+  {
+    DspJob js = {0}; js.p = ptrs_l; js.z = add_v;
+    ctx->finish(ctx->post(kp_sum5_v16_worker, &js, 1, 0, 0, 0, -1));
+    DspJob jt = {0}; jt.x = feat; jt.p = arena + meta->vecs[V_TS_SPOS]; jt.q = add_v; jt.z = x;
+    ctx->finish(ctx->post(kp_tok32_worker, &jt, 2, 0, 0, 0, -1));
+  }
+
+  for (int i = 0; i < 4; i++) {
+    int vb = V_TS_L0_BASE + i * 8, mb = M_TS_L0_QKV + i * 4;
+    int next_after = (i < 3) ? (mb + 4) : M_TH_PLAN_FC;
+    kp_lin_ex(ctx, &pf, arena, meta->mats, mb + 0, -1, x, qkv, 32, 0, 0, 0, 0, 0,
+              1, (const float *)(arena + meta->vecs[vb + 0]), (const float *)(arena + meta->vecs[vb + 1]), 0);
+    kp_ts_attn(ctx, &pf, arena, meta->mats, mb + 1, state, qkv,
+               (const float *)(arena + meta->vecs[vb + 2]), (const float *)(arena + meta->vecs[vb + 3]),
+               (const float *)(arena + meta->vecs[vb + 4]), (const float *)(arena + meta->vecs[vb + 5]),
+               act_bias, attn_o, i, 1);
+    kp_lin(ctx, &pf, arena, meta->mats, mb + 1, mb + 2, attn_o, x, 32, 0, 0, x, 0, 1);
+    kp_lin_ex(ctx, &pf, arena, meta->mats, mb + 2, mb + 3, x, qkv, 32, 2, gelu_t, 0, 0, 0,
+              1, (const float *)(arena + meta->vecs[vb + 6]), (const float *)(arena + meta->vecs[vb + 7]), 0);
+    kp_lin(ctx, &pf, arena, meta->mats, mb + 3, next_after, qkv, x, 32, 0, 0, x, 0, 1);
+  }
+
+  /* 9. Temporal Hydra (plan, lead, lead_prob, desire_state from s_last = x[31]) */
+  { DspJob j = {0}; j.x = x + 31 * 512; j.z = s_last; j.sites = 16; ctx->finish(ctx->post(kp_copy_v_worker, &j, 1, 0, 0, 0, -1)); }
+
+  #define RUN_TH(h_idx, m_base, out_ptr, sc_vid, next_m) do { \
+    DspJob jc_ = {0}; jc_.x = s_last; jc_.z = pm; jc_.sites = 16; ctx->finish(ctx->post(kp_copy_v_worker, &jc_, 1, 0, 0, 0, -1)); \
+    kp_mlp_gelu(ctx, &pf, arena, meta, gelu_t, pm, tmp_h, 1, V_TH_BASE + (h_idx)*2, V_TH_BASE + (h_idx)*2 + 1, (m_base), (m_base)+1, (m_base)+2); \
+    kp_lin(ctx, &pf, arena, meta->mats, (m_base)+2, (next_m), pm, (out_ptr), 1, 0, 0, 0, (sc_vid) >= 0 ? (const float *)(arena + meta->vecs[(sc_vid)]) : 0, 0); \
+  } while (0)
+  RUN_TH(0, M_TH_PLAN_FC,  plan_init, V_TH_SC_PLAN, M_TH_LEAD_FC);
+  RUN_TH(1, M_TH_LEAD_FC,  lead,      V_TH_SC_LEAD, M_TH_LPROB_FC);
+  RUN_TH(2, M_TH_LPROB_FC, lead_prob, -1,           M_TH_DES_FC);
+  RUN_TH(3, M_TH_DES_FC,   desire_st, -1,           M_PDH_CTX_KV);
+  #undef RUN_TH
+
+  /* 10. Plan Diffusion Head (PDH, 33 tokens, VTCM-resident pdh_ctx across all 3 layers!) */
+  kp_lin_ex(ctx, &pf, arena, meta->mats, M_PDH_CTX_KV, -1, x, qkv, 32, 0, 0, 0, 0, 0,
+            2, (const float *)(arena + meta->vecs[V_PDH_CTX_N]), 0, 0);
+  {
+    /* DMA-load slots 0..7 of pdh_k_w, pdh_k_wd, pdh_v_w (all 4 heads = 160 KiB) into vtcm+512K OVERLAPPED with pdh_embed! */
+    KmPdhCtxVtcm *vc = (KmPdhCtxVtcm *)(ctx->vtcm + KM_VTCM_PDH_CTX);
+    DspDmaDesc pdm[16] __attribute__((aligned(64)));
+    int di = 0;
+    for (int h = 0; h < 4; h++) {
+      const uint8_t *pkw  = (const uint8_t *)(state + KM_OFF_PDH_K_W)  + h * 9 * 2048;
+      const uint8_t *pkwd = (const uint8_t *)(state + KM_OFF_PDH_K_WD) + h * 9 * 1024;
+      const uint8_t *pvw  = (const uint8_t *)(state + KM_OFF_PDH_V_W)  + h * 2 * 9 * 1024;
+      if (di == 0) dma_start(&pdm[0], pkw, vc->k_w[h], 8 * 2048);
+      else dma_chain(&pdm[di - 1], &pdm[di], pkw, vc->k_w[h], 8 * 2048);
+      di++;
+      dma_chain(&pdm[di - 1], &pdm[di], pkwd, vc->k_wd[h], 8 * 1024); di++;
+      dma_chain(&pdm[di - 1], &pdm[di], pvw,        vc->v_w[h],         8 * 1024); di++;
+      dma_chain(&pdm[di - 1], &pdm[di], pvw + 9216, vc->v_w[h] + 12288, 8 * 1024); di++;
+    }
+    g_kp_pe.plan_init = plan_init; g_kp_pe.mean495 = (const float *)(arena + meta->vecs[V_PDH_MEAN495]);
+    g_kp_pe.inv_std495 = (const float *)(arena + meta->vecs[V_PDH_INVSTD495]);
+    g_kp_pe.mask495 = (const float *)(arena + meta->vecs[V_PDH_MASK495]);
+    g_kp_pe.freqs = (const float *)(arena + meta->vecs[V_PDH_FREQS]);
+    g_kp_pe.expand1 = (const float *)(arena + meta->vecs[V_PDH_EXPAND1]);
+    g_kp_pe.p0_out = p0; g_kp_pe.feat_out = feat_in;
+    DspJob je = {0}; int emb_gid = ctx->post(kp_pdh_embed_worker, &je, 2, 0, 0, 0, -1);
+    dma_wait(&pdm[15]);
+    kp_prefetch(&pf, ctx->vtcm, arena, meta->mats, M_PDH_CIN0);
+    ctx->finish(emb_gid);
+    DspJob jc = {0}; jc.x = state; jc.p = qkv; jc.q = arena + meta->vecs[V_PDH_CTX_KN]; jc.z = vc; jc.n = slot; jc.band = 1;
+    ctx->finish(ctx->post(kp_pdh_ctx_worker, &jc, 4, 0, 0, 0, -1));
+  }
+
+  kp_lin(ctx, &pf, arena, meta->mats, M_PDH_CIN0, M_PDH_CIN3, feat_in, attn_o, 33, 0, 0, 0, 0, 0);
+  kp_lin_ex(ctx, &pf, arena, meta->mats, M_PDH_CIN3, M_PDH_L0_QKV, attn_o, px_d, 33, 0, 0,
+            (const float *)(arena + meta->vecs[V_PDH_CHUNK_POS]), 0, 1,
+            4, (const float *)(arena + meta->vecs[V_PDH_CIN_N]), 0, silu_c);
+
+  for (int i = 0; i < 3; i++) {
+    int vb = V_PDH_L0_BASE + i * 4, mb = M_PDH_L0_QKV + i * 4;
+    int next_after = (i < 2) ? (mb + 4) : M_PDH_OUT_PROJ;
+    kp_lin_ex(ctx, &pf, arena, meta->mats, mb + 0, mb + 1, px_d, qkv, 33, 0, 0, 0, 0, 0,
+              2, (const float *)(arena + meta->vecs[vb + 0]), 0, 0);
+    kp_pdh_attn(ctx, &pf, arena, meta->mats, mb + 1, state, qkv,
+                (const float *)(arena + meta->vecs[vb + 1]), (const float *)(arena + meta->vecs[vb + 2]), attn_o);
+    kp_lin(ctx, &pf, arena, meta->mats, mb + 1, mb + 2, attn_o, px_d, 33, 0, 0, px_d, 0, 1);
+    kp_lin_ex(ctx, &pf, arena, meta->mats, mb + 2, mb + 3, px_d, qkv, 33, 0, 0, 0, 0, 0,
+              2, (const float *)(arena + meta->vecs[vb + 3]), 0, 0);
+    kp_lin_ex(ctx, &pf, arena, meta->mats, mb + 3, next_after, qkv, px_d, 33, 0, 0, px_d, 0, 1,
+              3, 0, 0, silu_c);
+  }
+
+  kp_lin_ex(ctx, &pf, arena, meta->mats, M_PDH_OUT_PROJ, M_PA_1, px_d, delta, 33, 0, 0, 0, 0, 0,
+            2, (const float *)(arena + meta->vecs[V_PDH_OUT_N]), 0, 0);
+  g_kp_pf.p0 = p0; g_kp_pf.delta = delta; g_kp_pf.mask495 = (const float *)(arena + meta->vecs[V_PDH_MASK495]);
+  g_kp_pf.std495 = (const float *)(arena + meta->vecs[V_PDH_STD495]); g_kp_pf.mean495 = (const float *)(arena + meta->vecs[V_PDH_MEAN495]);
+  g_kp_pf.pa_nw = (const float *)(arena + meta->vecs[V_PA_NW]); g_kp_pf.pa_nb = (const float *)(arena + meta->vecs[V_PA_NB]);
+  g_kp_pf.plan_495 = plan_495; g_kp_pf.pa_ln = pa_ln;
+  { DspJob j = {0}; j.p = ctx; ctx->finish(ctx->post(kp_pdh_finish_worker, &j, 1, 0, 0, 0, -1)); }
+
+  /* 11. plan_act_proj + action (no prefetch on final layer!) */
+  kp_lin(ctx, &pf, arena, meta->mats, M_PA_1, M_PA_3, pa_ln, tmp_h, 1, 2, silu_c, 0, 0, 0);
+  kp_lin(ctx, &pf, arena, meta->mats, M_PA_3, M_TH_ACT_FC, tmp_h, pm, 1, 0, 0, s_last, (const float *)(arena + meta->vecs[V_PA_GATE]), 3);
+  kp_mlp_gelu(ctx, &pf, arena, meta, gelu_t, pm, tmp_h, 1, V_TH_BASE + 8, V_TH_BASE + 9, M_TH_ACT_FC, M_TH_ACT_PROJ, M_TH_ACT_FIN);
+  kp_lin(ctx, &pf, arena, meta->mats, M_TH_ACT_FIN, -1, pm, action, 1, 0, 0, 0, (const float *)(arena + meta->vecs[V_TH_SC_ACT]), 0);
+
+  /* 12. Pack 2196 outputs & advance slot pointer */
   int at = 0;
-  for (int k = 0; k < 887; k++) o[at++] = g_km_pk.pp[k];
-  for (int k = 0; k < 12; k++)  o[at++] = g_km_pk.pose[k];
-  for (int k = 0; k < 18; k++)  o[at++] = g_km_pk.pp[887 + k];
-  for (int k = 0; k < 495; k++) o[at++] = g_km_pk.plan_495[k];
-  for (int k = 0; k < 495; k++) o[at++] = 0.0f;
-  for (int k = 0; k < 144; k++) o[at++] = g_km_pk.lead[k];
-  for (int k = 0; k < 3; k++)   o[at++] = g_km_pk.lead_prob[k];
-  for (int k = 0; k < 8; k++)   o[at++] = g_km_pk.desire_st[k];
-  for (int k = 0; k < 4; k++)   o[at++] = g_km_pk.action[k];
-  for (int k = 0; k < 64; k++)  o[at++] = g_km_pk.map_feat[k];
-  for (int k = 0; k < 64; k++)  o[at++] = g_km_pk.nav_feat[k];
-  o[at++] = 0.0f; o[at++] = 0.0f;
-  int32_t *hdr = (int32_t *)(g_km_pk.state + KM_OFF_HDR);
-  hdr[0] = (hdr[0] + 1) & 7;
+  for (int k = 0; k < 887; k++) out_2196[at++] = pp_fused[k];
+  for (int k = 0; k < 12; k++)  out_2196[at++] = pose[k];
+  for (int k = 0; k < 18; k++)  out_2196[at++] = pp_fused[887 + k];
+  for (int k = 0; k < 495; k++) out_2196[at++] = plan_495[k];
+  for (int k = 0; k < 495; k++) out_2196[at++] = 0.0f;
+  for (int k = 0; k < 144; k++) out_2196[at++] = lead[k];
+  for (int k = 0; k < 3; k++)   out_2196[at++] = lead_prob[k];
+  for (int k = 0; k < 8; k++)   out_2196[at++] = desire_st[k];
+  for (int k = 0; k < 4; k++)   out_2196[at++] = action[k];
+  for (int k = 0; k < 64; k++)  out_2196[at++] = map_feat[k];
+  for (int k = 0; k < 64; k++)  out_2196[at++] = nav_feat[k];
+  out_2196[at++] = 0.0f; out_2196[at++] = 0.0f;
+  hdr[0] = (slot + 1) & 7;
 }
 """
 
 
-# ***** Python Custom-Kernel Wrappers (ALL multi_hvx=True!) *****
-
-def km_hmx_linear(x: Tensor, w_chunks: Tensor, w_sizes: Tensor, rows: int, in_f: int, pad_in: int,
-                  out_f: int, pad_out: int, bits: int = 16, act: int = 0, curve: Tensor | None = None,
-                  add_src: Tensor | None = None, scale_vec: Tensor | None = None, add_mode: int = 0) -> Tensor:
-  planes = 2 if bits == 16 else 1
-  n_chunks = int(w_sizes.shape[0])
-  has_scale = 1 if scale_vec is not None else 0
-  cv = curve if curve is not None else x
-  ad = add_src if add_src is not None else x
-  sc = scale_vec if scale_vec is not None else x
-  out = Tensor.empty(rows, out_f, dtype=dtypes.float, device=x.device) if x.ndim == 2 else Tensor.empty(out_f, dtype=dtypes.float, device=x.device)
-  fxn = dsp_kernel(
-    f"km_lin_{rows}x{in_f}x{out_f}_b{bits}_a{act}_d{add_mode}_s{has_scale}",
-    toplevel=KM_LIN_C,
-    multi_hvx=True,
-    body=f"km_hmx_linear_run(dsp_ctx, (const float *)$1, (float *)$0, (const uint8_t *)$2, (const uint32_t *)$3, "
-         f"(const V *)$4, (const float *)$5, (const float *)$6, "
-         f"{n_chunks}, {rows}, {in_f}, {pad_in}, {out_f}, {pad_out}, {planes}, {act}, {add_mode}, {has_scale});",
-  )
-  return Tensor.custom_kernel(out, x, w_chunks, w_sizes, cv, ad, sc, fxn=fxn)[0]
-
-
-def km_layernorm(x: Tensor, w: Tensor, b: Tensor) -> Tensor:
-  dim = int(x.shape[-1])
-  rows = int(x.numel()) // dim
-  assert dim % 32 == 0
-  njobs = 1 if rows == 1 else 2
-  out = Tensor.empty(*x.shape, dtype=dtypes.float, device=x.device)
-  fxn = dsp_kernel(
-    f"km_ln_{rows}x{dim}",
-    toplevel=KM_GLUE_C,
-    multi_hvx=True,
-    body=f"DspJob j={{0}}; j.x=(void *)$1; j.p=$2; j.q=$3; j.z=$0; j.sites={rows}; j.tiles={dim}; "
-         f"dsp_ctx->finish(dsp_ctx->post(km_ln_worker, &j, {njobs}, 0, 0, 0, -1));",
-  )
-  return Tensor.custom_kernel(out, x, w, b, fxn=fxn)[0]
-
-
-def km_rmsnorm(x: Tensor, w: Tensor) -> Tensor:
-  dim = int(x.shape[-1])
-  rows = int(x.numel()) // dim
-  assert dim % 32 == 0
-  njobs = 1 if rows == 1 else 2
-  out = Tensor.empty(*x.shape, dtype=dtypes.float, device=x.device)
-  fxn = dsp_kernel(
-    f"km_rms_{rows}x{dim}",
-    toplevel=KM_GLUE_C,
-    multi_hvx=True,
-    body=f"DspJob j={{0}}; j.x=(void *)$1; j.p=$2; j.z=$0; j.sites={rows}; j.tiles={dim}; "
-         f"dsp_ctx->finish(dsp_ctx->post(km_rms_worker, &j, {njobs}, 0, 0, 0, -1));",
-  )
-  return Tensor.custom_kernel(out, x, w, fxn=fxn)[0]
-
-
-def km_rectify(x: Tensor, curve: Tensor, name: str = "km_rect") -> Tensor:
-  n = int(x.numel())
-  assert n % 32 == 0
-  nv = n // 32
-  njobs = 1 if nv <= 4 else 2
-  out = Tensor.empty(*x.shape, dtype=dtypes.float, device=x.device)
-  fxn = dsp_kernel(
-    f"{name}_{n}",
-    toplevel=KM_GLUE_C,
-    multi_hvx=True,
-    body=f"DspJob j={{0}}; j.x=(void *)$1; j.p=$2; j.z=$0; j.sites={nv}; "
-         f"dsp_ctx->finish(dsp_ctx->post(km_rect_worker, &j, {njobs}, 0, 0, 0, -1));",
-  )
-  return Tensor.custom_kernel(out, x, curve, fxn=fxn)[0]
-
-
-def km_mean_cols(x: Tensor) -> Tensor:
-  rows, cols = int(x.shape[0]), int(x.shape[1])
-  assert cols % 64 == 0
-  out = Tensor.empty(cols, dtype=dtypes.float, device=x.device)
-  fxn = dsp_kernel(
-    f"km_mean_{rows}x{cols}",
-    toplevel=KM_GLUE_C,
-    multi_hvx=True,
-    body=f"DspJob j={{0}}; j.x=(void *)$1; j.z=$0; j.sites={rows}; j.tiles={cols // 32}; "
-         f"dsp_ctx->finish(dsp_ctx->post(km_mean_cols_worker, &j, 2, 0, 0, 0, -1));",
-  )
-  return Tensor.custom_kernel(out, x, fxn=fxn)[0]
-
-
-def km_se_mul_gelu(fc32: Tensor, se_logits: Tensor, gelu_curve: Tensor) -> Tensor:
-  out = Tensor.empty(32, 1024, dtype=dtypes.float, device=fc32.device)
-  fxn = dsp_kernel(
-    "km_se_mul_gelu",
-    toplevel=KM_GLUE_C,
-    multi_hvx=True,
-    body="void *sg = dsp_ctx->vtcm; "
-         "DspJob j1={0}; j1.x=(void *)$2; j1.z=sg; dsp_ctx->finish(dsp_ctx->post(km_se_sig_worker, &j1, 2, 0, 0, 0, -1)); "
-         "DspJob j2={0}; j2.x=(void *)$1; j2.p=sg; j2.q=$3; j2.z=$0; dsp_ctx->finish(dsp_ctx->post(km_se_mul_gelu_worker, &j2, 2, 0, 0, 0, -1));",
-  )
-  return Tensor.custom_kernel(out, fc32, se_logits, gelu_curve, fxn=fxn)[0]
-
+# ***** Python Custom-Kernel Wrappers (ONLY 3 kernels per frame + 1 reset + 1 prepare_next!) *****
 
 def km_state_reset(state: Tensor) -> Tensor:
   fxn = dsp_kernel(
     "km_state_reset",
-    toplevel=KM_GLUE_C,
+    toplevel=KM_POLICY_C,
     multi_hvx=True,
-    body="DspJob j={0}; j.x=$0; dsp_ctx->finish(dsp_ctx->post(km_state_reset_worker, &j, 1, 0, 0, 0, -1));",
+    body="DspJob j={0}; j.x=$0; dsp_ctx->finish(dsp_ctx->post(kp_state_reset_worker, &j, 1, 0, 0, 0, -1));",
   )
   return Tensor.custom_kernel(state, fxn=fxn)[0]
-
-
-def km_state_step(state: Tensor, feat: Tensor, map_feat: Tensor, nav_feat: Tensor, controls: Tensor,
-                  desire_idx: Tensor, tpos_hist: Tensor) -> tuple[Tensor, ...]:
-  dev = state.device
-  hist_feat = Tensor.empty(32, 512, dtype=dtypes.float, device=dev)
-  d_both = Tensor.empty(2, 200, dtype=dtypes.float, device=dev)
-  mn_both = Tensor.empty(2, 128, dtype=dtypes.float, device=dev)
-  tpos_k = Tensor.empty(512, dtype=dtypes.float, device=dev)
-  traffic = Tensor.empty(2, dtype=dtypes.float, device=dev)
-  action_t = Tensor.empty(2, dtype=dtypes.float, device=dev)
-  fxn = dsp_kernel(
-    "km_state_step",
-    toplevel=KM_GLUE_C,
-    multi_hvx=True,
-    body="g_km_st.state=(float *)$0; g_km_st.hist_feat=(float *)$1; g_km_st.d_both=(float *)$2; "
-         "g_km_st.mn_both=(float *)$3; g_km_st.tpos_k=(float *)$4; g_km_st.traffic_out=(float *)$5; g_km_st.action_t_out=(float *)$6; "
-         "g_km_st.feat=(const float *)$7; g_km_st.map_feat=(const float *)$8; g_km_st.nav_feat=(const float *)$9; "
-         "g_km_st.controls=(const float *)$10; g_km_st.desire_idx=(const int32_t *)$11; g_km_st.tpos_hist=(const float *)$12; "
-         "DspJob j={0}; dsp_ctx->finish(dsp_ctx->post(km_state_step_worker, &j, 2, 0, 0, 0, -1));",
-  )
-  res = Tensor.custom_kernel(state, hist_feat, d_both, mn_both, tpos_k, traffic, action_t,
-                             feat, map_feat, nav_feat, controls, desire_idx, tpos_hist, fxn=fxn)
-  return res[:7]
-
-
-def km_tok_build(hist_feat: Tensor, feat: Tensor, tpos_k: Tensor, tpos_live: Tensor, spos: Tensor,
-                 tr: Tensor, at: Tensor, d_emb: Tensor, mn_emb: Tensor) -> Tensor:
-  out = Tensor.empty(64, 512, dtype=dtypes.float, device=feat.device)
-  fxn = dsp_kernel(
-    "km_tok_build",
-    toplevel=KM_GLUE_C,
-    multi_hvx=True,
-    body="g_km_tok.x_out=(float *)$0; g_km_tok.hist_feat=(const float *)$1; g_km_tok.feat=(const float *)$2; "
-         "g_km_tok.tpos_k=(const float *)$3; g_km_tok.tpos_live=(const float *)$4; g_km_tok.spos=(const float *)$5; "
-         "g_km_tok.tr=(const float *)$6; g_km_tok.at=(const float *)$7; g_km_tok.d_emb=(const float *)$8; g_km_tok.mn_emb=(const float *)$9; "
-         "DspJob j={0}; dsp_ctx->finish(dsp_ctx->post(km_tok_build_worker, &j, 2, 0, 0, 0, -1));",
-  )
-  return Tensor.custom_kernel(out, hist_feat, feat, tpos_k, tpos_live, spos, tr, at, d_emb, mn_emb, fxn=fxn)[0]
-
-
-def km_extract_last(x: Tensor) -> Tensor:
-  out = Tensor.empty(512, dtype=dtypes.float, device=x.device)
-  fxn = dsp_kernel(
-    "km_extract_last",
-    toplevel=KM_GLUE_C,
-    multi_hvx=True,
-    body="DspJob j={0}; j.x=(void *)$1; j.z=$0; dsp_ctx->finish(dsp_ctx->post(km_copy_last_worker, &j, 1, 0, 0, 0, -1));",
-  )
-  return Tensor.custom_kernel(out, x, fxn=fxn)[0]
-
-
-def km_ts_attn_qkv(state: Tensor, qkv: Tensor, qn_w: Tensor, qn_b: Tensor, kn_w: Tensor, kn_b: Tensor,
-                   act_bias: Tensor, layer: int) -> tuple[Tensor, Tensor]:
-  out = Tensor.empty(64, 512, dtype=dtypes.float, device=state.device)
-  fxn = dsp_kernel(
-    f"km_ts_attn_l{layer}",
-    toplevel=KM_ATTN_C,
-    multi_hvx=True,
-    body=f"km_ts_attn_qkv_run(dsp_ctx, (float *)$1, (const float *)$2, (const float *)$3, (const float *)$4, "
-         f"(const float *)$5, (const float *)$6, (const float *)$7, (float *)$0, {layer});",
-  )
-  o_t, st_t = Tensor.custom_kernel(out, state, qkv, qn_w, qn_b, kn_w, kn_b, act_bias, fxn=fxn)[:2]
-  return o_t, st_t
-
-
-def km_pdh_ctx_update_kv(state: Tensor, ctx_kv: Tensor, ctx_knorm: Tensor) -> Tensor:
-  fxn = dsp_kernel(
-    "km_pdh_ctx_update",
-    toplevel=KM_ATTN_C,
-    multi_hvx=True,
-    body="km_pdh_ctx_update_kv_run(dsp_ctx, (float *)$0, (const float *)$1, (const float *)$2);",
-  )
-  return Tensor.custom_kernel(state, ctx_kv, ctx_knorm, fxn=fxn)[0]
-
-
-def km_pdh_embed(plan_init: Tensor, mean495: Tensor, inv_std495: Tensor, mask495: Tensor,
-                 freqs: Tensor, expand1: Tensor) -> tuple[Tensor, Tensor]:
-  dev = plan_init.device
-  p0 = Tensor.empty(495, dtype=dtypes.float, device=dev)
-  feat_in = Tensor.empty(33, 383, dtype=dtypes.float, device=dev)
-  fxn = dsp_kernel(
-    "km_pdh_embed",
-    toplevel=KM_GLUE_C,
-    multi_hvx=True,
-    body="g_km_pe.p0_out=(float *)$0; g_km_pe.feat_out=(float *)$1; g_km_pe.plan_init=(const float *)$2; "
-         "g_km_pe.mean495=(const float *)$3; g_km_pe.inv_std495=(const float *)$4; g_km_pe.mask495=(const float *)$5; "
-         "g_km_pe.freqs=(const float *)$6; g_km_pe.expand1=(const float *)$7; "
-         "DspJob j={0}; dsp_ctx->finish(dsp_ctx->post(km_pdh_embed_worker, &j, 1, 0, 0, 0, -1)); "
-         "dsp_ctx->finish(dsp_ctx->post(km_pdh_embed_rows_worker, &j, 2, 0, 0, 0, -1));",
-  )
-  res = Tensor.custom_kernel(p0, feat_in, plan_init, mean495, inv_std495, mask495, freqs, expand1, fxn=fxn)
-  return res[0], res[1]
-
-
-def km_pdh_attn_qkv(state: Tensor, pqkv: Tensor, qn: Tensor, kn: Tensor, layer: int) -> Tensor:
-  out = Tensor.empty(33, 256, dtype=dtypes.float, device=pqkv.device)
-  fxn = dsp_kernel(
-    f"km_pdh_attn_l{layer}",
-    toplevel=KM_ATTN_C,
-    multi_hvx=True,
-    body="km_pdh_attn_qkv_run(dsp_ctx, (const float *)$1, (const float *)$2, (const float *)$3, (const float *)$4, (float *)$0);",
-  )
-  return Tensor.custom_kernel(out, state, pqkv, qn, kn, fxn=fxn)[0]
-
-
-def km_swiglu(pfc: Tensor, silu_curve: Tensor) -> Tensor:
-  out = Tensor.empty(33, 768, dtype=dtypes.float, device=pfc.device)
-  fxn = dsp_kernel(
-    "km_swiglu_33x768",
-    toplevel=KM_GLUE_C,
-    multi_hvx=True,
-    body="DspJob j={0}; j.x=(void *)$1; j.p=$2; j.z=$0; dsp_ctx->finish(dsp_ctx->post(km_swiglu_worker, &j, 2, 0, 0, 0, -1));",
-  )
-  return Tensor.custom_kernel(out, pfc, silu_curve, fxn=fxn)[0]
-
-
-def km_pdh_finish(p0: Tensor, delta: Tensor, mask495: Tensor, std495: Tensor, mean495: Tensor,
-                  pa_nw: Tensor, pa_nb: Tensor) -> tuple[Tensor, Tensor]:
-  dev = p0.device
-  plan_495 = Tensor.empty(495, dtype=dtypes.float, device=dev)
-  pa_ln = Tensor.empty(495, dtype=dtypes.float, device=dev)
-  fxn = dsp_kernel(
-    "km_pdh_finish",
-    toplevel=KM_GLUE_C,
-    multi_hvx=True,
-    body="g_km_pf.plan_495=(float *)$0; g_km_pf.pa_ln=(float *)$1; g_km_pf.p0=(const float *)$2; "
-         "g_km_pf.delta=(const float *)$3; g_km_pf.mask495=(const float *)$4; g_km_pf.std495=(const float *)$5; "
-         "g_km_pf.mean495=(const float *)$6; g_km_pf.pa_nw=(const float *)$7; g_km_pf.pa_nb=(const float *)$8; "
-         "DspJob j={0}; j.p=dsp_ctx; dsp_ctx->finish(dsp_ctx->post(km_pdh_finish_worker, &j, 1, 0, 0, 0, -1));",
-  )
-  res = Tensor.custom_kernel(plan_495, pa_ln, p0, delta, mask495, std495, mean495, pa_nw, pa_nb, fxn=fxn)
-  return res[0], res[1]
-
-
-def km_pack_out(state: Tensor, pp: Tensor, pose: Tensor, plan_495: Tensor, lead: Tensor, lead_prob: Tensor,
-                desire_st: Tensor, action: Tensor, map_feat: Tensor, nav_feat: Tensor) -> Tensor:
-  out = Tensor.empty(2196, dtype=dtypes.float, device=state.device)
-  fxn = dsp_kernel(
-    "km_pack_out",
-    toplevel=KM_GLUE_C,
-    multi_hvx=True,
-    body="g_km_pk.out=(float *)$0; g_km_pk.state=(float *)$1; g_km_pk.pp=(const float *)$2; g_km_pk.pose=(const float *)$3; "
-         "g_km_pk.plan_495=(const float *)$4; g_km_pk.lead=(const float *)$5; g_km_pk.lead_prob=(const float *)$6; "
-         "g_km_pk.desire_st=(const float *)$7; g_km_pk.action=(const float *)$8; g_km_pk.map_feat=(const float *)$9; "
-         "g_km_pk.nav_feat=(const float *)$10; "
-         "DspJob j={0}; dsp_ctx->finish(dsp_ctx->post(km_pack_out_worker, &j, 1, 0, 0, 0, -1));",
-  )
-  return Tensor.custom_kernel(out, state, pp, pose, plan_495, lead, lead_prob, desire_st, action, map_feat, nav_feat, fxn=fxn)[0]
 
 
 def km_map_encoder(state: Tensor, nav_map: Tensor, w0: Tensor, w1: Tensor, w2: Tensor, w3: Tensor,
@@ -1939,3 +2115,26 @@ def km_map_encoder(state: Tensor, nav_map: Tensor, w0: Tensor, w1: Tensor, w2: T
   )
   o_t, st_t = Tensor.custom_kernel(out, state, nav_map, w0, w1, w2, w3, gn_params, silu_curve, zero_out, fxn=fxn)[:2]
   return o_t, st_t
+
+
+def km_policy_forward(state: Tensor, fc32: Tensor, hm: Tensor, controls: Tensor, navigation: Tensor,
+                      arena: Tensor, meta: Tensor) -> Tensor:
+  out = Tensor.empty(2196, dtype=dtypes.float, device=state.device)
+  fxn = dsp_kernel(
+    "km_policy_fwd",
+    toplevel=KM_POLICY_C,
+    multi_hvx=True,
+    body="km_policy_run(dsp_ctx, (float *)$0, (float *)$1, (const float *)$2, (const float *)$3, "
+         "(const float *)$4, (const float *)$5, (const uint8_t *)$6, (const KmPolicyMeta *)$7);",
+  )
+  return Tensor.custom_kernel(out, state, fc32, hm, controls, navigation, arena, meta, fxn=fxn)[0]
+
+
+def km_prepare_next(state: Tensor, arena: Tensor, meta: Tensor) -> Tensor:
+  fxn = dsp_kernel(
+    "km_prepare_next",
+    toplevel=KM_POLICY_C,
+    multi_hvx=True,
+    body="km_prepare_next_run(dsp_ctx, (float *)$0, (const uint8_t *)$1, (const KmPolicyMeta *)$2);",
+  )
+  return Tensor.custom_kernel(state, arena, meta, fxn=fxn)[0]

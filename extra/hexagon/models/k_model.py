@@ -1,9 +1,11 @@
 # Openpilot k-model (FastViT + streaming KV + map_encoder + navigation + Plan Diffusion Head) on Hexagon v68 DSP.
-# Loads format "2" kmodel.safetensors:
-#   - FastViT 16-bit HMX/HVX vision backbone (fastvit_ops.py, multi_hvx=True)
-#   - All-multi_hvx=True 2xHVX + 16-bit HMX policy, VTCM map_encoder, fused QKV streaming attention, and 33-token PDH
-#     (zero tinygrad elementwise kernels, zero HVX mode switches per frame!)
+# Loads format "2" kmodel.safetensors (zero LFS change) and runs in ONLY 3 DSP kernels per frame (+ 1 prepare_next):
+#   1. fastvit_forward: 16-bit HMX/HVX vision backbone (~3.4 ms)
+#   2. km_map_encoder:  100% VTCM 2xHVX + 8-bit HMX NHWC map_encoder (~0.02 ms cached/zero, ~1.0 ms fresh)
+#   3. km_policy_run:   single fused streaming 2xHVX + mixed 8/16-bit HMX policy engine with 8x128 KiB VTCM
+#                       DMA weight prefetch ring, 8-bit KV cache, and transactional prepare_next() fast path (~4.5 ms!)
 from __future__ import annotations
+import struct
 import numpy as np
 from tinygrad import Tensor, TinyJit, dtypes
 from tinygrad.uop.ops import UOp
@@ -13,11 +15,7 @@ from extra.hexagon.layout import (
 )
 from extra.hexagon.fastvit_ops import FASTVIT_STATE_BYTES, fastvit_reset, fastvit_forward
 from extra.hexagon.kmodel_ops import (
-  KMODEL_STATE_FLOATS,
-  km_hmx_linear, km_layernorm, km_rmsnorm, km_rectify, km_mean_cols, km_se_mul_gelu,
-  km_state_reset, km_state_step, km_tok_build, km_extract_last,
-  km_ts_attn_qkv, km_pdh_ctx_update_kv, km_pdh_embed, km_pdh_attn_qkv, km_swiglu,
-  km_pdh_finish, km_pack_out, km_map_encoder,
+  KMODEL_STATE_FLOATS, km_state_reset, km_map_encoder, km_policy_forward, km_prepare_next,
 )
 
 KMODEL_FORMAT = "2"
@@ -54,21 +52,8 @@ def _compute_zero_map_feat(ts: dict[str, np.ndarray]) -> np.ndarray:
   return x.reshape(64, 4, 4, 4, 4).mean(axis=(2, 4)).reshape(1024).astype(np.float32)
 
 
-class _KMLinear:
-  """Zero-FD 2xHVX + HMX float32 linear layer with fused activation, residual add, and output scale."""
-  def __init__(self, out_f: int, in_f: int, pad_in: int, pad_out: int, bits: int, w_chunks: Tensor, w_sizes: Tensor):
-    self.out_f, self.in_f, self.pad_in, self.pad_out, self.bits = out_f, in_f, pad_in, pad_out, bits
-    self.w_chunks, self.w_sizes = w_chunks, w_sizes
-
-  def __call__(self, x: Tensor, act: int = 0, curve: Tensor | None = None,
-               add_src: Tensor | None = None, scale_vec: Tensor | None = None, add_mode: int = 0) -> Tensor:
-    rows = 1 if x.ndim == 1 else int(x.shape[0])
-    return km_hmx_linear(x, self.w_chunks, self.w_sizes, rows, self.in_f, self.pad_in, self.out_f, self.pad_out,
-                         bits=self.bits, act=act, curve=curve, add_src=add_src, scale_vec=scale_vec, add_mode=add_mode)
-
-
 class KModel:
-  """Openpilot k-model on Hexagon v68 DSP via tinygrad."""
+  """Openpilot k-model on Hexagon v68 DSP via tinygrad (3-kernel fused streaming architecture)."""
   def __init__(self, weights_path: str, device: str = "DSP"):
     ts, meta = read_safetensors(weights_path)
     if meta.get("format") != KMODEL_FORMAT or meta.get("kind") != "kmodel":
@@ -76,54 +61,59 @@ class KModel:
     self.meta, self.device = meta, device
     self.output_slices = {k: slice(*v) for k, v in meta["output_slices"].items()}
 
-    # Pack ALL constant weights (FastViT + policy + HMX chunks) into ONE 128-byte aligned DSP arena (1 DMA-buf FD total).
+    # Pack ALL constant weights (FastViT + map_encoder + fused policy arena + meta) into ONE 128B-aligned DSP arena.
     ar = WeightArena()
     views: list[tuple[int, int, tuple[int, ...], object]] = []
+    mats: list[tuple[int, int, int, int, int, int, int, int]] = []
+    vecs: list[int] = []
 
-    def stage(arr: np.ndarray, dt) -> int:
+    def stage_view(arr: np.ndarray, dt) -> int:
       a = np.ascontiguousarray(arr)
       off = ar.add(a)
       idx = len(views)
       views.append((off, a.nbytes, a.shape, dt))
       return idx
 
-    def stage_f32(arr: np.ndarray) -> int:
-      return stage(np.asarray(arr, np.float32), dtypes.float)
+    def add_vec(arr: np.ndarray, dt=np.float32, pad32: bool = False) -> None:
+      a = np.ascontiguousarray(np.asarray(arr, dt))
+      if pad32:
+        a = a.reshape(-1)
+        pad = (-len(a)) % 32
+        if pad: a = np.pad(a, (0, pad))
+      vecs.append(ar.add(a))
 
-    def stage_f32_pad32(arr: np.ndarray) -> int:
-      a = np.asarray(arr, np.float32).reshape(-1)
-      pad = (-len(a)) % 32
-      return stage(np.pad(a, (0, pad)) if pad else a, dtypes.float)
-
-    def stage_i32(arr: np.ndarray) -> int:
-      return stage(np.asarray(arr, np.int32), dtypes.int32)
-
-    def stage_lin_quant(q: np.ndarray, step: np.ndarray, bias: np.ndarray | None = None, slot: int = 128 << 10) -> tuple:
+    def add_mat_quant(q: np.ndarray, step: np.ndarray, bias: np.ndarray | None, bits: int) -> None:
       out_f, in_f = q.shape
+      if bits == 8 and q.dtype == np.int16:
+        w_f32 = q.astype(np.float32) * np.asarray(step, np.float32)[:, None]
+        row_max = np.maximum(np.max(np.abs(w_f32), axis=1), 1e-12)
+        step = (row_max / 127.0).astype(np.float32)
+        q = np.clip(np.rint(w_f32 / step[:, None]), -127, 127).astype(np.int8)
       pad_in, pad_out = (-in_f) % 64, (-out_f) % 32
       qp = np.pad(q, ((0, pad_out), (0, pad_in))) if (pad_in or pad_out) else q
       sp = np.pad(np.asarray(step, np.float32), (0, pad_out), constant_values=np.float32(1e-12 / 32639)) if pad_out else np.asarray(step, np.float32)
       bp = np.zeros(out_f + pad_out, np.float32) if bias is None else np.pad(np.asarray(bias, np.float32), (0, pad_out))
-      chunks, _ = pack_matrix_f32({"weight": qp, "step": sp, "bias": bp}, slot=slot, planes_param=False)
-      bits = 16 if q.dtype == np.int16 else 8
-      w_idx = stage(assemble([p for c in chunks for p in c]), dtypes.uint8)
-      s_idx = stage(np.array([chunk_size(c) for c in chunks], dtype=np.uint32), dtypes.uint32)
-      return (out_f, in_f, in_f + pad_in, out_f + pad_out, bits, w_idx, s_idx)
+      chunks, _ = pack_matrix_f32({"weight": qp, "step": sp, "bias": bp}, slot=128 << 10, planes_param=False)
+      planes = 2 if qp.dtype == np.int16 else 1
+      w_off = ar.add(assemble([p for c in chunks for p in c]))
+      sz_off = ar.add(np.array([chunk_size(c) for c in chunks], dtype=np.uint32))
+      mats.append((w_off, sz_off, len(chunks), in_f, in_f + pad_in, out_f, out_f + pad_out, planes))
 
-    def stage_lin(prefix: str) -> tuple:
+    def add_mat(prefix: str, bits: int = 8) -> None:
       if prefix + ".step" in ts:
-        return stage_lin_quant(ts[prefix + ".weight"], ts[prefix + ".step"], ts.get(prefix + ".bias"))
+        add_mat_quant(ts[prefix + ".weight"], ts[prefix + ".step"], ts.get(prefix + ".bias"), bits=bits)
+        return
       w = ts[prefix + ".weight"]
-      blob, sizes, pad_in, pad_out = pack_linear_f32(w, ts.get(prefix + ".bias"), bits=16, slot=128 << 10)
-      return (w.shape[0], w.shape[1], pad_in, pad_out, 16, stage(blob, dtypes.uint8), stage(sizes, dtypes.uint32))
+      blob, sizes, pad_in, pad_out = pack_linear_f32(w, ts.get(prefix + ".bias"), bits=bits, slot=128 << 10)
+      mats.append((ar.add(blob), ar.add(sizes), len(sizes), w.shape[1], pad_in, w.shape[0], pad_out, 2 if bits == 16 else 1))
 
-    def stage_lin_cat(prefixes: tuple[str, ...]) -> tuple:
+    def add_mat_cat(prefixes: tuple[str, ...], bits: int = 8) -> None:
       qs = [ts[f"{p}.weight"] for p in prefixes]
       ss = [ts[f"{p}.step"] for p in prefixes]
       bs = [ts.get(f"{p}.bias", np.zeros(ts[f"{p}.weight"].shape[0], np.float32)) for p in prefixes]
-      return stage_lin_quant(np.concatenate(qs, axis=0), np.concatenate(ss, axis=0), np.concatenate(bs, axis=0))
+      add_mat_quant(np.concatenate(qs, axis=0), np.concatenate(ss, axis=0), np.concatenate(bs, axis=0), bits=bits)
 
-    # 1. Pack FastViT 16-bit vision arena + offset table in exact fastvit_forward_run order
+    # 1. FastViT 16-bit vision arena + offset table
     fv_ar = WeightArena()
     offs: list[int] = [fv_ar.add(ts["gelu_table"])]
     offs.append(fv_ar.add(pack_pointwise(fields(ts, "stem0"))))
@@ -146,120 +136,91 @@ class KModel:
         offs.append(fv_ar.add(pack_pointwise(fields(ts, t + "out"))))
     offs.append(fv_ar.add(pack_depthwise(fields(ts, "final"))))
     offs.append(fv_ar.add(np.ascontiguousarray(ts["final.step"], np.float32)))
-    fv_arena_i = stage(fv_ar.to_numpy(), dtypes.uint8)
-    fv_offs_i = stage(np.array(offs, dtype=np.uint32), dtypes.uint32)
+    fv_arena_i = stage_view(fv_ar.to_numpy(), dtypes.uint8)
+    fv_offs_i = stage_view(np.array(offs, dtype=np.uint32), dtypes.uint32)
 
-    # 2. Curves
-    curves = np.ascontiguousarray(ts["curves"], np.float32)
-    gelu_erf_i = stage_f32(curves[0:128])
-    gelu_tanh_i = stage_f32(curves[128:256])
-    silu_i = stage_f32(curves[256:384])
-
-    # 3. Vision head (SE + head.fc)
-    vh_se1_s, vh_se2_s, vh_head_s = stage_lin("vh.se.fc1"), stage_lin("vh.se.fc2"), stage_lin("vh.head.fc")
-
-    # 4. Point policy
-    pp_mlp1_s = (stage_f32(ts["pp.summarizer.mlp1.norm.weight"]), stage_f32(ts["pp.summarizer.mlp1.norm.bias"]),
-                 stage_lin("pp.summarizer.mlp1.c_fc"), stage_lin("pp.summarizer.mlp1.c_proj"))
-    pp_mlp2_s = (stage_f32(ts["pp.summarizer.mlp2.norm.weight"]), stage_f32(ts["pp.summarizer.mlp2.norm.bias"]),
-                 stage_lin("pp.summarizer.mlp2.c_fc"), stage_lin("pp.summarizer.mlp2.c_proj"))
-    pp_names = ("lane_lines", "lane_lines_prob", "road_edges", "meta", "desire_pred",
-                "wide_from_device_euler", "road_transform")
-    pp_fused_s = stage_lin_cat(tuple(f"pp.final.{h}" for h in pp_names))
-    pp_pose_mlp_s = (stage_f32(ts["pp.hydra.head_mlp.pose.norm.weight"]), stage_f32(ts["pp.hydra.head_mlp.pose.norm.bias"]),
-                     stage_lin("pp.hydra.head_mlp.pose.c_fc"), stage_lin("pp.hydra.head_mlp.pose.c_proj"))
-    pp_pose_final_s = stage_lin("pp.final.pose")
-    pp_pose_scale_i = stage_f32_pad32(ts["pp.scale.pose"])
-
-    # 5. Off-policy spatial MLP1/MLP2
-    ts_mlp1_s = (stage_f32(ts["ts.mlp1.norm.weight"]), stage_f32(ts["ts.mlp1.norm.bias"]),
-                 stage_lin("ts.mlp1.c_fc"), stage_lin("ts.mlp1.c_proj"))
-    ts_mlp2_s = (stage_f32(ts["ts.mlp2.norm.weight"]), stage_f32(ts["ts.mlp2.norm.bias"]),
-                 stage_lin("ts.mlp2.c_fc"), stage_lin("ts.mlp2.c_proj"))
-
-    # 6. Map encoder (conv0 f32 + conv1/2/3 NHWC 16-bit HMX!) & Navigation encoder
-    map_w0_i = stage_f32(ts["map.conv0.weight"].reshape(-1))
+    # 2. Map encoder views (conv0 f32 + conv1/2/3 NHWC 8-bit HMX!)
+    map_w0_i = stage_view(ts["map.conv0.weight"].astype(np.float32).reshape(-1), dtypes.float)
     map_w_hmx_i = []
     for idx in (1, 2, 3):
       w_nhwc = ts[f"map.conv{idx}.weight"].astype(np.float32).transpose(0, 2, 3, 1)
-      blob, sizes, _, _ = pack_linear_f32(w_nhwc.reshape(w_nhwc.shape[0], -1), bias=None, bits=16, slot=512 << 10)
+      blob, sizes, _, _ = pack_linear_f32(w_nhwc.reshape(w_nhwc.shape[0], -1), bias=None, bits=8, slot=512 << 10)
       assert len(sizes) == 1
-      map_w_hmx_i.append(stage(blob, dtypes.uint8))
+      map_w_hmx_i.append(stage_view(blob, dtypes.uint8))
     gn_parts = []
     for idx in range(4):
       gn_parts.extend([ts[f"map.gn{idx}.weight"].astype(np.float32), ts[f"map.gn{idx}.bias"].astype(np.float32)])
-    map_gn_i = stage_f32(np.concatenate(gn_parts))
-    map_zero_i = stage_f32(_compute_zero_map_feat(ts))
-    map_proj_s, nav_fc0_s, nav_fc1_s = stage_lin("map.proj"), stage_lin("nav.fc0"), stage_lin("nav.fc1")
+    map_gn_i = stage_view(np.concatenate(gn_parts), dtypes.float)
+    map_zero_i = stage_view(_compute_zero_map_feat(ts), dtypes.float)
+    curves = np.ascontiguousarray(ts["curves"], np.float32)
+    silu_map_i = stage_view(curves[256:384], dtypes.float)
 
-    # 7. Embeddings & Adapters
-    ts_tpos_hist_i = stage_f32(ts["ts.temporal_pos_hist"])
-    ts_tpos_live_i = stage_f32(ts["ts.temporal_pos_live"])
-    ts_spos_i = stage_f32(ts["ts.spatial_pos"])
-    ts_desire0_s, ts_desire2_s = stage_lin("ts.desire.0"), stage_lin("ts.desire.2")
-    ts_traffic0_s, ts_traffic2_s = stage_lin("ts.traffic.0"), stage_lin("ts.traffic.2")
-    ts_action_t0_s, ts_action_t2_s = stage_lin("ts.action_t.0"), stage_lin("ts.action_t.2")
-    ts_nav_norm_i = (stage_f32(ts["ts.nav_adapter.norm.weight"]), stage_f32(ts["ts.nav_adapter.norm.bias"]))
-    ts_nav1_s, ts_nav3_s = stage_lin("ts.nav_adapter.1"), stage_lin("ts.nav_adapter.3")
-    ts_act_bias_i = stage_f32(ts["ts.act_bias"])
-    ts_desire_idx_i = stage_i32(ts["ts.desire_idx"])
-
-    # 8. 4-layer Temporal Transformer (fused q+kv -> qkv!)
-    ts_layers_s = []
+    # 3. Policy Matrix Table (EXACT order matching M_* enum in kmodel_ops.py: 75 matrices!)
+    # 16-bit kept on sensitive vision head, spatial/point summarizers, and final driving outputs;
+    # 8-bit used on all bulk transformer/PDH/embedding weights (0.30% active-nav error, ~2x less weight bandwidth!).
+    add_mat("vh.se.fc1", bits=16); add_mat("vh.se.fc2", bits=16); add_mat("vh.head.fc", bits=16)
+    add_mat("pp.summarizer.mlp1.c_fc", bits=16); add_mat("pp.summarizer.mlp1.c_proj", bits=16)
+    add_mat("pp.summarizer.mlp2.c_fc", bits=16); add_mat("pp.summarizer.mlp2.c_proj", bits=16)
+    pp_names = ("lane_lines", "lane_lines_prob", "road_edges", "meta", "desire_pred",
+                "wide_from_device_euler", "road_transform")
+    add_mat_cat(tuple(f"pp.final.{h}" for h in pp_names), bits=16)
+    add_mat("pp.hydra.head_mlp.pose.c_fc", bits=8); add_mat("pp.hydra.head_mlp.pose.c_proj", bits=8)
+    add_mat("pp.final.pose", bits=16)
+    add_mat("ts.mlp1.c_fc", bits=16); add_mat("ts.mlp1.c_proj", bits=16)
+    add_mat("ts.mlp2.c_fc", bits=16); add_mat("ts.mlp2.c_proj", bits=16)
+    add_mat("map.proj", bits=8); add_mat("nav.fc0", bits=8); add_mat("nav.fc1", bits=8)
+    add_mat("ts.desire.0", bits=8); add_mat("ts.desire.2", bits=8)
+    add_mat("ts.traffic.0", bits=8); add_mat("ts.traffic.2", bits=8)
+    add_mat("ts.action_t.0", bits=8); add_mat("ts.action_t.2", bits=8)
+    add_mat("ts.nav_adapter.1", bits=8); add_mat("ts.nav_adapter.3", bits=8)
     for i in range(4):
       p = f"ts.l{i}."
-      ts_layers_s.append({
-        "an_w": stage_f32(ts[p + "attn.norm.weight"]), "an_b": stage_f32(ts[p + "attn.norm.bias"]),
-        "qkv": stage_lin_cat((p + "attn.q", p + "attn.kv")),
-        "qn_w": stage_f32(ts[p + "attn.q_norm.weight"]), "qn_b": stage_f32(ts[p + "attn.q_norm.bias"]),
-        "kn_w": stage_f32(ts[p + "attn.k_norm.weight"]), "kn_b": stage_f32(ts[p + "attn.k_norm.bias"]),
-        "proj": stage_lin(p + "attn.proj"),
-        "mn_w": stage_f32(ts[p + "mlp.norm.weight"]), "mn_b": stage_f32(ts[p + "mlp.norm.bias"]),
-        "fc": stage_lin(p + "mlp.fc"), "mproj": stage_lin(p + "mlp.proj"),
-      })
-
-    # 9. Temporal Hydra
-    th_heads_s = {}
-    for h in ("plan", "lead", "lead_prob", "desire_state", "action"):
-      th_heads_s[h] = (
-        stage_f32(ts[f"th.{h}.mlp.norm.weight"]), stage_f32(ts[f"th.{h}.mlp.norm.bias"]),
-        stage_lin(f"th.{h}.mlp.c_fc"), stage_lin(f"th.{h}.mlp.c_proj"), stage_lin(f"th.{h}.final"),
-        stage_f32_pad32(ts[f"th.scale.{h}"]) if f"th.scale.{h}" in ts else None,
-      )
-
-    # 10. Plan Diffusion Head (PDH, 33 active tokens, fused q+kv -> qkv!)
-    pdh_ctx_norm_i = stage_f32(ts["pdh.ctx_norm.weight"])
-    pdh_ctx_kv_s = stage_lin("pdh.ctx_kv")
-    pdh_ctx_knorm_i = stage_f32(ts["pdh.ctx_k_norm.weight"])
-    pdh_mask495_i = stage_f32(ts["pdh.mask495"])
-    pdh_mean495_i = stage_f32(ts["pdh.mean495"])
-    pdh_std495_i = stage_f32(ts["pdh.std495"])
-    pdh_inv_std495_i = stage_f32(ts["pdh.inv_std495"])
-    pdh_freqs_i = stage_f32(ts["pdh.freqs"])
-    pdh_chunk_pos_i = stage_f32(ts["pdh.chunk_pos"])
-    pdh_expand1_i = stage_f32(ts["pdh.expand1"])
-    pdh_cin0_s = stage_lin("pdh.chunk_in.0")
-    pdh_cin_norm_i = stage_f32(ts["pdh.chunk_in.norm.weight"])
-    pdh_cin3_s = stage_lin("pdh.chunk_in.3")
-    pdh_layers_s = []
+      add_mat_cat((p + "attn.q", p + "attn.kv"), bits=8)
+      add_mat(p + "attn.proj", bits=8); add_mat(p + "mlp.fc", bits=8); add_mat(p + "mlp.proj", bits=8)
+    for h, bits in (("plan", 16), ("lead", 16), ("lead_prob", 8), ("desire_state", 8), ("action", 16)):
+      add_mat(f"th.{h}.mlp.c_fc", bits=bits); add_mat(f"th.{h}.mlp.c_proj", bits=bits); add_mat(f"th.{h}.final", bits=bits)
+    add_mat("pdh.ctx_kv", bits=8); add_mat("pdh.chunk_in.0", bits=8); add_mat("pdh.chunk_in.3", bits=8)
     for i in range(3):
       p = f"pdh.l{i}."
-      pdh_layers_s.append({
-        "an": stage_f32(ts[p + "attn.norm.weight"]),
-        "qkv": stage_lin_cat((p + "attn.q", p + "attn.kv")),
-        "qn": stage_f32(ts[p + "attn.q_norm.weight"]), "kn": stage_f32(ts[p + "attn.k_norm.weight"]),
-        "proj": stage_lin(p + "attn.proj"),
-        "mn": stage_f32(ts[p + "mlp.norm.weight"]),
-        "fc": stage_lin(p + "mlp.fc"), "mproj": stage_lin(p + "mlp.proj"),
-      })
-    pdh_out_norm_i = stage_f32(ts["pdh.out_norm.weight"])
-    pdh_out_proj_s = stage_lin("pdh.out_proj")
+      add_mat_cat((p + "attn.q", p + "attn.kv"), bits=8)
+      add_mat(p + "attn.proj", bits=8); add_mat(p + "mlp.fc", bits=8); add_mat(p + "mlp.proj", bits=8)
+    add_mat("pdh.out_proj", bits=16); add_mat("pa.1", bits=8); add_mat("pa.3", bits=8)
+    assert len(mats) == 75
 
-    # 11. plan_act_proj
-    pa_norm_w_i = stage_f32(ts["pa.norm.weight"])
-    pa_norm_b_i = stage_f32(ts["pa.norm.bias"])
-    pa_1_s, pa_3_s = stage_lin("pa.1"), stage_lin("pa.3")
-    pa_gate_i = stage_f32_pad32(ts["pa.gate"])
+    # 4. Policy Vector Table (EXACT order matching V_* enum in kmodel_ops.py: 92 vectors!)
+    add_vec(curves[0:128]); add_vec(curves[128:256]); add_vec(curves[256:384])
+    add_vec(ts["pp.summarizer.mlp1.norm.weight"]); add_vec(ts["pp.summarizer.mlp1.norm.bias"])
+    add_vec(ts["pp.summarizer.mlp2.norm.weight"]); add_vec(ts["pp.summarizer.mlp2.norm.bias"])
+    add_vec(ts["pp.hydra.head_mlp.pose.norm.weight"]); add_vec(ts["pp.hydra.head_mlp.pose.norm.bias"])
+    add_vec(ts["pp.scale.pose"], pad32=True)
+    add_vec(ts["ts.mlp1.norm.weight"]); add_vec(ts["ts.mlp1.norm.bias"])
+    add_vec(ts["ts.mlp2.norm.weight"]); add_vec(ts["ts.mlp2.norm.bias"])
+    add_vec(ts["ts.temporal_pos_hist"]); add_vec(ts["ts.temporal_pos_live"]); add_vec(ts["ts.spatial_pos"])
+    add_vec(ts["ts.nav_adapter.norm.weight"]); add_vec(ts["ts.nav_adapter.norm.bias"])
+    add_vec(ts["ts.act_bias"]); add_vec(ts["ts.desire_idx"], dt=np.int32)
+    for i in range(4):
+      p = f"ts.l{i}."
+      for k in ("attn.norm.weight", "attn.norm.bias", "attn.q_norm.weight", "attn.q_norm.bias",
+                "attn.k_norm.weight", "attn.k_norm.bias", "mlp.norm.weight", "mlp.norm.bias"):
+        add_vec(ts[p + k])
+    for h in ("plan", "lead", "lead_prob", "desire_state", "action"):
+      add_vec(ts[f"th.{h}.mlp.norm.weight"]); add_vec(ts[f"th.{h}.mlp.norm.bias"])
+    for h in ("plan", "lead", "action"):
+      add_vec(ts[f"th.scale.{h}"], pad32=True)
+    for k in ("pdh.ctx_norm.weight", "pdh.ctx_k_norm.weight", "pdh.mask495", "pdh.mean495", "pdh.std495",
+              "pdh.inv_std495", "pdh.freqs", "pdh.chunk_pos", "pdh.expand1", "pdh.chunk_in.norm.weight"):
+      add_vec(ts[k])
+    for i in range(3):
+      p = f"pdh.l{i}."
+      for k in ("attn.norm.weight", "attn.q_norm.weight", "attn.k_norm.weight", "mlp.norm.weight"):
+        add_vec(ts[p + k])
+    add_vec(ts["pdh.out_norm.weight"])
+    add_vec(ts["pa.norm.weight"]); add_vec(ts["pa.norm.bias"]); add_vec(ts["pa.gate"], pad32=True)
+    assert len(vecs) == 92
+
+    # Pack KmPolicyMeta struct inside the same arena!
+    meta_bytes = b"".join(struct.pack("<IIHHHHHH", *m) for m in mats) + struct.pack(f"<{len(vecs)}I", *vecs)
+    meta_i = stage_view(np.frombuffer(meta_bytes, np.uint8), dtypes.uint8)
 
     # Upload ONE single weight arena buffer and bind zero-FD Buffer.view() Tensors
     self._weight_arena = Tensor(ar.to_numpy(), device=device).realize()
@@ -270,56 +231,18 @@ class KModel:
       t = Tensor(UOp.from_buffer(base_buf.view(nb, off).allocate(), dt))
       return t.reshape(shape) if len(shape) != 1 else t
 
-    def L(spec: tuple) -> _KMLinear:
-      out_f, in_f, pad_in, pad_out, bits, w_i, s_i = spec
-      return _KMLinear(out_f, in_f, pad_in, pad_out, bits, V(w_i), V(s_i))
-
     self.fv_arena, self.fv_offs = V(fv_arena_i), V(fv_offs_i)
-    self.gelu_erf_curve, self.gelu_tanh_curve, self.silu_curve = V(gelu_erf_i), V(gelu_tanh_i), V(silu_i)
-    self.vh_se1, self.vh_se2, self.vh_head = L(vh_se1_s), L(vh_se2_s), L(vh_head_s)
-    self.pp_mlp1 = (V(pp_mlp1_s[0]), V(pp_mlp1_s[1]), L(pp_mlp1_s[2]), L(pp_mlp1_s[3]))
-    self.pp_mlp2 = (V(pp_mlp2_s[0]), V(pp_mlp2_s[1]), L(pp_mlp2_s[2]), L(pp_mlp2_s[3]))
-    self.pp_final_fused = L(pp_fused_s)
-    self.pp_pose_mlp = (V(pp_pose_mlp_s[0]), V(pp_pose_mlp_s[1]), L(pp_pose_mlp_s[2]), L(pp_pose_mlp_s[3]))
-    self.pp_pose_final, self.pp_pose_scale = L(pp_pose_final_s), V(pp_pose_scale_i)
-    self.ts_mlp1 = (V(ts_mlp1_s[0]), V(ts_mlp1_s[1]), L(ts_mlp1_s[2]), L(ts_mlp1_s[3]))
-    self.ts_mlp2 = (V(ts_mlp2_s[0]), V(ts_mlp2_s[1]), L(ts_mlp2_s[2]), L(ts_mlp2_s[3]))
     self.map_w0 = V(map_w0_i)
     self.map_w1, self.map_w2, self.map_w3 = V(map_w_hmx_i[0]), V(map_w_hmx_i[1]), V(map_w_hmx_i[2])
-    self.map_gn, self.map_zero_out = V(map_gn_i), V(map_zero_i)
-    self.map_proj, self.nav_fc0, self.nav_fc1 = L(map_proj_s), L(nav_fc0_s), L(nav_fc1_s)
-    self.ts_tpos_hist, self.ts_tpos_live, self.ts_spos = V(ts_tpos_hist_i), V(ts_tpos_live_i), V(ts_spos_i)
-    self.ts_desire0, self.ts_desire2 = L(ts_desire0_s), L(ts_desire2_s)
-    self.ts_traffic0, self.ts_traffic2 = L(ts_traffic0_s), L(ts_traffic2_s)
-    self.ts_action_t0, self.ts_action_t2 = L(ts_action_t0_s), L(ts_action_t2_s)
-    self.ts_nav_norm = (V(ts_nav_norm_i[0]), V(ts_nav_norm_i[1]))
-    self.ts_nav1, self.ts_nav3 = L(ts_nav1_s), L(ts_nav3_s)
-    self.ts_act_bias, self.ts_desire_idx = V(ts_act_bias_i), V(ts_desire_idx_i)
-    self.ts_layers = [{
-      "an_w": V(d["an_w"]), "an_b": V(d["an_b"]), "qkv": L(d["qkv"]),
-      "qn_w": V(d["qn_w"]), "qn_b": V(d["qn_b"]), "kn_w": V(d["kn_w"]), "kn_b": V(d["kn_b"]),
-      "proj": L(d["proj"]), "mn_w": V(d["mn_w"]), "mn_b": V(d["mn_b"]), "fc": L(d["fc"]), "mproj": L(d["mproj"]),
-    } for d in ts_layers_s]
-    self.th_heads = {h: (V(t[0]), V(t[1]), L(t[2]), L(t[3]), L(t[4]), V(t[5]) if t[5] is not None else None) for h, t in th_heads_s.items()}
-    self.pdh_ctx_norm, self.pdh_ctx_kv, self.pdh_ctx_knorm = V(pdh_ctx_norm_i), L(pdh_ctx_kv_s), V(pdh_ctx_knorm_i)
-    self.pdh_mask495, self.pdh_mean495 = V(pdh_mask495_i), V(pdh_mean495_i)
-    self.pdh_std495, self.pdh_inv_std495 = V(pdh_std495_i), V(pdh_inv_std495_i)
-    self.pdh_freqs, self.pdh_chunk_pos, self.pdh_expand1 = V(pdh_freqs_i), V(pdh_chunk_pos_i), V(pdh_expand1_i)
-    self.pdh_cin0, self.pdh_cin_norm, self.pdh_cin3 = L(pdh_cin0_s), V(pdh_cin_norm_i), L(pdh_cin3_s)
-    self.pdh_layers = [{
-      "an": V(d["an"]), "qkv": L(d["qkv"]),
-      "qn": V(d["qn"]), "kn": V(d["kn"]),
-      "proj": L(d["proj"]), "mn": V(d["mn"]), "fc": L(d["fc"]), "mproj": L(d["mproj"]),
-    } for d in pdh_layers_s]
-    self.pdh_out_norm, self.pdh_out_proj = V(pdh_out_norm_i), L(pdh_out_proj_s)
-    self.pa_norm_w, self.pa_norm_b = V(pa_norm_w_i), V(pa_norm_b_i)
-    self.pa_1, self.pa_3, self.pa_gate = L(pa_1_s), L(pa_3_s), V(pa_gate_i)
+    self.map_gn, self.map_zero_out, self.silu_curve = V(map_gn_i), V(map_zero_i), V(silu_map_i)
+    self.policy_meta = V(meta_i)
 
-    # 12. Persistent DSP states (3 buffers total: _weight_arena + fv_state + km_state)
+    # Persistent DSP states (3 buffers total: _weight_arena + fv_state + km_state)
     self.fv_state = Tensor.empty(FASTVIT_STATE_BYTES, dtype=dtypes.uint8, device=device).realize()
     self.km_state = Tensor.empty(KMODEL_STATE_FLOATS, dtype=dtypes.float, device=device).realize()
 
     self._reset_jit = TinyJit(self._reset_fn)
+    self._prep_jit = TinyJit(self._prepare_next_fn)
     self._step_jit = TinyJit(self._forward)
     self.reset()
 
@@ -328,95 +251,20 @@ class KModel:
     s2 = km_state_reset(self.km_state)
     return (s1[:1].cast(dtypes.float) + s2[:1]).contiguous()
 
-  def _mlp_gelu(self, x: Tensor, spec: tuple) -> Tensor:
-    nw, nb, fc, proj = spec
-    h = fc(km_layernorm(x, nw, nb), act=2, curve=self.gelu_tanh_curve)
-    return proj(h, add_src=x, add_mode=1)
+  def _prepare_next_fn(self) -> Tensor:
+    return km_prepare_next(self.km_state, self._weight_arena, self.policy_meta)
 
   def _forward(self, pixels: Tensor, controls: Tensor, nav_map: Tensor, navigation: Tensor) -> Tensor:
-    # 1. FastViT vision -> [32, 1024] float32 (2xHVX + HMX in 2 MiB VTCM)
     fc32, _ = fastvit_forward(self.fv_state, pixels, self.fv_arena, self.fv_offs)
-
-    # 2. Vision head: SE + GELU(erf) + head.fc -> [32, 512]
-    se_mean = km_mean_cols(fc32)
-    se_logits = self.vh_se2(self.vh_se1(se_mean, act=1))
-    vh = km_se_mul_gelu(fc32, se_logits, self.gelu_erf_curve)
-    vis = self.vh_head(vh)  # (32, 512)
-
-    # 3. Point policy
-    pm = km_mean_cols(vis)  # (512,)
-    px = self._mlp_gelu(self._mlp_gelu(pm, self.pp_mlp1), self.pp_mlp2)
-    pp_fused = self.pp_final_fused(px)
-    pose = self.pp_pose_final(self._mlp_gelu(px, self.pp_pose_mlp), scale_vec=self.pp_pose_scale)
-
-    # 4. Spatial MLP1/MLP2 -> feat[32, 512]
-    feat = self._mlp_gelu(self._mlp_gelu(vis, self.ts_mlp1), self.ts_mlp2)
-
-    # 5. Map encoder (100% VTCM 2xHVX + 16-bit HMX!) & Navigation encoder
     hm, st = km_map_encoder(self.km_state, nav_map, self.map_w0, self.map_w1, self.map_w2, self.map_w3,
                             self.map_gn, self.silu_curve, self.map_zero_out)
-    map_feat = self.map_proj(hm)  # (64,)
-    nav_feat = self.nav_fc1(self.nav_fc0(navigation, act=2, curve=self.silu_curve))  # (64,)
-
-    # 6. State step (ring buffers + batched [d_k, d_live] & [hist_mn, map_nav])
-    st, hist_feat, d_both, mn_both, tpos_k, traffic, action_t = km_state_step(
-      st, feat, map_feat, nav_feat, controls, self.ts_desire_idx, self.ts_tpos_hist
-    )
-
-    # 7. Batched embeddings & fused [64, 512] token builder
-    tr_emb = self.ts_traffic2(self.ts_traffic0(traffic, act=2, curve=self.silu_curve))
-    at_emb = self.ts_action_t2(self.ts_action_t0(action_t, act=2, curve=self.silu_curve))
-    d_emb = self.ts_desire2(self.ts_desire0(d_both, act=2, curve=self.silu_curve))  # (2, 512)
-    mn_emb = self.ts_nav3(self.ts_nav1(km_layernorm(mn_both, *self.ts_nav_norm), act=2, curve=self.silu_curve))  # (2, 512)
-    x = km_tok_build(hist_feat, feat, tpos_k, self.ts_tpos_live, self.ts_spos, tr_emb, at_emb, d_emb, mn_emb)
-
-    # 8. 4-layer fused QKV streaming KV Temporal Transformer (3-buffer pipelined 2xHVX + HMX, exact masked-slot skip!)
-    for i, L in enumerate(self.ts_layers):
-      qkv = L["qkv"](km_layernorm(x, L["an_w"], L["an_b"]))  # (64, 1536)
-      attn_o, st = km_ts_attn_qkv(st, qkv, L["qn_w"], L["qn_b"], L["kn_w"], L["kn_b"], self.ts_act_bias, layer=i)
-      x = L["proj"](attn_o, add_src=x, add_mode=1)
-      mh = L["fc"](km_layernorm(x, L["mn_w"], L["mn_b"]), act=2, curve=self.gelu_tanh_curve)
-      x = L["mproj"](mh, add_src=x, add_mode=1)
-
-    s_last = km_extract_last(x)  # (512,)
-
-    # 9. Temporal hydra (plan, lead, lead_prob, desire_state)
-    def run_th(name: str, inp: Tensor) -> Tensor:
-      nw, nb, fc, proj, fin, sc = self.th_heads[name]
-      return fin(self._mlp_gelu(inp, (nw, nb, fc, proj)), scale_vec=sc)
-
-    plan_init = run_th("plan", s_last)
-    lead = run_th("lead", s_last)
-    lead_prob = run_th("lead_prob", s_last)
-    desire_state = run_th("desire_state", s_last)
-
-    # 10. Plan Diffusion Head (PDH, 33 active tokens, fused QKV + 3-buffer pipelined 2xHVX + HMX!)
-    ctx_kv = self.pdh_ctx_kv(km_rmsnorm(x, self.pdh_ctx_norm))  # (64, 512)
-    st = km_pdh_ctx_update_kv(st, ctx_kv, self.pdh_ctx_knorm)
-
-    p0, feat_in = km_pdh_embed(plan_init, self.pdh_mean495, self.pdh_inv_std495, self.pdh_mask495, self.pdh_freqs, self.pdh_expand1)
-    cin_h = km_rectify(km_rmsnorm(self.pdh_cin0(feat_in), self.pdh_cin_norm), self.silu_curve, name="km_silu")
-    px_d = self.pdh_cin3(cin_h, add_src=self.pdh_chunk_pos, add_mode=1)  # (33, 256)
-
-    for i, L in enumerate(self.pdh_layers):
-      pqkv = L["qkv"](km_rmsnorm(px_d, L["an"]))  # (33, 768)
-      po = km_pdh_attn_qkv(st, pqkv, L["qn"], L["kn"], layer=i)
-      px_d = L["proj"](po, add_src=px_d, add_mode=1)
-      pfc = L["fc"](km_rmsnorm(px_d, L["mn"]))  # (33, 1536)
-      px_d = L["mproj"](km_swiglu(pfc, self.silu_curve), add_src=px_d, add_mode=1)
-
-    delta = self.pdh_out_proj(km_rmsnorm(px_d, self.pdh_out_norm))  # (33, 15)
-    plan_495, pa_ln = km_pdh_finish(p0, delta, self.pdh_mask495, self.pdh_std495, self.pdh_mean495, self.pa_norm_w, self.pa_norm_b)
-
-    # 11. plan_act_proj + action (fused pa_3 + pa_gate * pa_h + s_last!)
-    act_in = self.pa_3(self.pa_1(pa_ln, act=2, curve=self.silu_curve), add_src=s_last, scale_vec=self.pa_gate, add_mode=3)
-    action = run_th("action", act_in)
-
-    # 12. Pack all 2196 outputs & advance state slot pointer in one kernel
-    return km_pack_out(st, pp_fused, pose, plan_495, lead, lead_prob, desire_state, action, map_feat, nav_feat)
+    return km_policy_forward(st, fc32, hm, controls, navigation, self._weight_arena, self.policy_meta)
 
   def reset(self) -> None:
     self._reset_jit()
+
+  def prepare_next(self) -> None:
+    self._prep_jit()
 
   def __call__(self, pixels: Tensor, controls: Tensor, nav_map: Tensor, navigation: Tensor) -> Tensor:
     return self._step_jit(pixels, controls, nav_map, navigation)
