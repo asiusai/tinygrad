@@ -1,9 +1,9 @@
 # Openpilot k-model (FastViT + streaming KV + map_encoder + navigation + Plan Diffusion Head) on Hexagon v68 DSP.
 # Loads format "2" kmodel.safetensors (zero LFS change) and runs in ONLY 3 DSP kernels per frame (+ 1 prepare_next):
 #   1. fastvit_forward: 16-bit HMX/HVX vision backbone (~3.4 ms)
-#   2. km_map_encoder:  100% VTCM 2xHVX + 8-bit HMX NHWC map_encoder (~0.02 ms cached/zero, ~1.0 ms fresh)
-#   3. km_policy_run:   single fused streaming 2xHVX + mixed 8/16-bit HMX policy engine with 8x128 KiB VTCM
-#                       DMA weight prefetch ring, 8-bit KV cache, and transactional prepare_next() fast path (~4.5 ms!)
+#   2. km_map_encoder:  100% VTCM 2xHVX + 16-bit HMX NHWC map_encoder (~0.02 ms cached/zero, ~1.4 ms fresh)
+#   3. km_policy_run:   single fused streaming 2xHVX + 16-bit HMX policy engine with 8x128 KiB VTCM
+#                       DMA weight prefetch ring, 16-bit KV cache, and transactional prepare_next() fast path (~10 ms total!)
 from __future__ import annotations
 import struct
 import numpy as np
@@ -82,36 +82,30 @@ class KModel:
         if pad: a = np.pad(a, (0, pad))
       vecs.append(ar.add(a))
 
-    def add_mat_quant(q: np.ndarray, step: np.ndarray, bias: np.ndarray | None, bits: int) -> None:
+    def add_mat_quant(q: np.ndarray, step: np.ndarray, bias: np.ndarray | None) -> None:
       out_f, in_f = q.shape
-      if bits == 8 and q.dtype == np.int16:
-        w_f32 = q.astype(np.float32) * np.asarray(step, np.float32)[:, None]
-        row_max = np.maximum(np.max(np.abs(w_f32), axis=1), 1e-12)
-        step = (row_max / 127.0).astype(np.float32)
-        q = np.clip(np.rint(w_f32 / step[:, None]), -127, 127).astype(np.int8)
       pad_in, pad_out = (-in_f) % 64, (-out_f) % 32
       qp = np.pad(q, ((0, pad_out), (0, pad_in))) if (pad_in or pad_out) else q
       sp = np.pad(np.asarray(step, np.float32), (0, pad_out), constant_values=np.float32(1e-12 / 32639)) if pad_out else np.asarray(step, np.float32)
       bp = np.zeros(out_f + pad_out, np.float32) if bias is None else np.pad(np.asarray(bias, np.float32), (0, pad_out))
       chunks, _ = pack_matrix_f32({"weight": qp, "step": sp, "bias": bp}, slot=128 << 10, planes_param=False)
-      planes = 2 if qp.dtype == np.int16 else 1
       w_off = ar.add(assemble([p for c in chunks for p in c]))
       sz_off = ar.add(np.array([chunk_size(c) for c in chunks], dtype=np.uint32))
-      mats.append((w_off, sz_off, len(chunks), in_f, in_f + pad_in, out_f, out_f + pad_out, planes))
+      mats.append((w_off, sz_off, len(chunks), in_f, in_f + pad_in, out_f, out_f + pad_out, 2))
 
-    def add_mat(prefix: str, bits: int = 8) -> None:
+    def add_mat(prefix: str) -> None:
       if prefix + ".step" in ts:
-        add_mat_quant(ts[prefix + ".weight"], ts[prefix + ".step"], ts.get(prefix + ".bias"), bits=bits)
+        add_mat_quant(ts[prefix + ".weight"], ts[prefix + ".step"], ts.get(prefix + ".bias"))
         return
       w = ts[prefix + ".weight"]
-      blob, sizes, pad_in, pad_out = pack_linear_f32(w, ts.get(prefix + ".bias"), bits=bits, slot=128 << 10)
-      mats.append((ar.add(blob), ar.add(sizes), len(sizes), w.shape[1], pad_in, w.shape[0], pad_out, 2 if bits == 16 else 1))
+      blob, sizes, pad_in, pad_out = pack_linear_f32(w, ts.get(prefix + ".bias"), bits=16, slot=128 << 10)
+      mats.append((ar.add(blob), ar.add(sizes), len(sizes), w.shape[1], pad_in, w.shape[0], pad_out, 2))
 
-    def add_mat_cat(prefixes: tuple[str, ...], bits: int = 8) -> None:
+    def add_mat_cat(prefixes: tuple[str, ...]) -> None:
       qs = [ts[f"{p}.weight"] for p in prefixes]
       ss = [ts[f"{p}.step"] for p in prefixes]
       bs = [ts.get(f"{p}.bias", np.zeros(ts[f"{p}.weight"].shape[0], np.float32)) for p in prefixes]
-      add_mat_quant(np.concatenate(qs, axis=0), np.concatenate(ss, axis=0), np.concatenate(bs, axis=0), bits=bits)
+      add_mat_quant(np.concatenate(qs, axis=0), np.concatenate(ss, axis=0), np.concatenate(bs, axis=0))
 
     # 1. FastViT 16-bit vision arena + offset table
     fv_ar = WeightArena()
@@ -139,12 +133,12 @@ class KModel:
     fv_arena_i = stage_view(fv_ar.to_numpy(), dtypes.uint8)
     fv_offs_i = stage_view(np.array(offs, dtype=np.uint32), dtypes.uint32)
 
-    # 2. Map encoder views (conv0 f32 + conv1/2/3 NHWC 8-bit HMX!)
+    # 2. Map encoder views (conv0 f32 + conv1/2/3 NHWC 16-bit HMX)
     map_w0_i = stage_view(ts["map.conv0.weight"].astype(np.float32).reshape(-1), dtypes.float)
     map_w_hmx_i = []
     for idx in (1, 2, 3):
       w_nhwc = ts[f"map.conv{idx}.weight"].astype(np.float32).transpose(0, 2, 3, 1)
-      blob, sizes, _, _ = pack_linear_f32(w_nhwc.reshape(w_nhwc.shape[0], -1), bias=None, bits=8, slot=512 << 10)
+      blob, sizes, _, _ = pack_linear_f32(w_nhwc.reshape(w_nhwc.shape[0], -1), bias=None, bits=16, slot=512 << 10)
       assert len(sizes) == 1
       map_w_hmx_i.append(stage_view(blob, dtypes.uint8))
     gn_parts = []
@@ -155,36 +149,34 @@ class KModel:
     curves = np.ascontiguousarray(ts["curves"], np.float32)
     silu_map_i = stage_view(curves[256:384], dtypes.float)
 
-    # 3. Policy Matrix Table (EXACT order matching M_* enum in kmodel_ops.py: 75 matrices!)
-    # 16-bit kept on sensitive vision head, spatial/point summarizers, and final driving outputs;
-    # 8-bit used on all bulk transformer/PDH/embedding weights (0.30% active-nav error, ~2x less weight bandwidth!).
-    add_mat("vh.se.fc1", bits=16); add_mat("vh.se.fc2", bits=16); add_mat("vh.head.fc", bits=16)
-    add_mat("pp.summarizer.mlp1.c_fc", bits=16); add_mat("pp.summarizer.mlp1.c_proj", bits=16)
-    add_mat("pp.summarizer.mlp2.c_fc", bits=16); add_mat("pp.summarizer.mlp2.c_proj", bits=16)
+    # 3. Policy Matrix Table (EXACT order matching M_* enum in kmodel_ops.py: 75 matrices, all 16-bit HMX!)
+    add_mat("vh.se.fc1"); add_mat("vh.se.fc2"); add_mat("vh.head.fc")
+    add_mat("pp.summarizer.mlp1.c_fc"); add_mat("pp.summarizer.mlp1.c_proj")
+    add_mat("pp.summarizer.mlp2.c_fc"); add_mat("pp.summarizer.mlp2.c_proj")
     pp_names = ("lane_lines", "lane_lines_prob", "road_edges", "meta", "desire_pred",
                 "wide_from_device_euler", "road_transform")
-    add_mat_cat(tuple(f"pp.final.{h}" for h in pp_names), bits=16)
-    add_mat("pp.hydra.head_mlp.pose.c_fc", bits=8); add_mat("pp.hydra.head_mlp.pose.c_proj", bits=8)
-    add_mat("pp.final.pose", bits=16)
-    add_mat("ts.mlp1.c_fc", bits=16); add_mat("ts.mlp1.c_proj", bits=16)
-    add_mat("ts.mlp2.c_fc", bits=16); add_mat("ts.mlp2.c_proj", bits=16)
-    add_mat("map.proj", bits=8); add_mat("nav.fc0", bits=8); add_mat("nav.fc1", bits=8)
-    add_mat("ts.desire.0", bits=8); add_mat("ts.desire.2", bits=8)
-    add_mat("ts.traffic.0", bits=8); add_mat("ts.traffic.2", bits=8)
-    add_mat("ts.action_t.0", bits=8); add_mat("ts.action_t.2", bits=8)
-    add_mat("ts.nav_adapter.1", bits=8); add_mat("ts.nav_adapter.3", bits=8)
+    add_mat_cat(tuple(f"pp.final.{h}" for h in pp_names))
+    add_mat("pp.hydra.head_mlp.pose.c_fc"); add_mat("pp.hydra.head_mlp.pose.c_proj")
+    add_mat("pp.final.pose")
+    add_mat("ts.mlp1.c_fc"); add_mat("ts.mlp1.c_proj")
+    add_mat("ts.mlp2.c_fc"); add_mat("ts.mlp2.c_proj")
+    add_mat("map.proj"); add_mat("nav.fc0"); add_mat("nav.fc1")
+    add_mat("ts.desire.0"); add_mat("ts.desire.2")
+    add_mat("ts.traffic.0"); add_mat("ts.traffic.2")
+    add_mat("ts.action_t.0"); add_mat("ts.action_t.2")
+    add_mat("ts.nav_adapter.1"); add_mat("ts.nav_adapter.3")
     for i in range(4):
       p = f"ts.l{i}."
-      add_mat_cat((p + "attn.q", p + "attn.kv"), bits=8)
-      add_mat(p + "attn.proj", bits=8); add_mat(p + "mlp.fc", bits=8); add_mat(p + "mlp.proj", bits=8)
-    for h, bits in (("plan", 16), ("lead", 16), ("lead_prob", 8), ("desire_state", 8), ("action", 16)):
-      add_mat(f"th.{h}.mlp.c_fc", bits=bits); add_mat(f"th.{h}.mlp.c_proj", bits=bits); add_mat(f"th.{h}.final", bits=bits)
-    add_mat("pdh.ctx_kv", bits=8); add_mat("pdh.chunk_in.0", bits=8); add_mat("pdh.chunk_in.3", bits=8)
+      add_mat_cat((p + "attn.q", p + "attn.kv"))
+      add_mat(p + "attn.proj"); add_mat(p + "mlp.fc"); add_mat(p + "mlp.proj")
+    for h in ("plan", "lead", "lead_prob", "desire_state", "action"):
+      add_mat(f"th.{h}.mlp.c_fc"); add_mat(f"th.{h}.mlp.c_proj"); add_mat(f"th.{h}.final")
+    add_mat("pdh.ctx_kv"); add_mat("pdh.chunk_in.0"); add_mat("pdh.chunk_in.3")
     for i in range(3):
       p = f"pdh.l{i}."
-      add_mat_cat((p + "attn.q", p + "attn.kv"), bits=8)
-      add_mat(p + "attn.proj", bits=8); add_mat(p + "mlp.fc", bits=8); add_mat(p + "mlp.proj", bits=8)
-    add_mat("pdh.out_proj", bits=16); add_mat("pa.1", bits=8); add_mat("pa.3", bits=8)
+      add_mat_cat((p + "attn.q", p + "attn.kv"))
+      add_mat(p + "attn.proj"); add_mat(p + "mlp.fc"); add_mat(p + "mlp.proj")
+    add_mat("pdh.out_proj"); add_mat("pa.1"); add_mat("pa.3")
     assert len(mats) == 75
 
     # 4. Policy Vector Table (EXACT order matching V_* enum in kmodel_ops.py: 92 vectors!)
