@@ -18,7 +18,8 @@ def save_artifact(path, run, **metadata): jit_save(run, path, metadata={k:json.d
 
 def load_artifact(path):
   metadata = safe_load_metadata(path)[2]['__metadata__']
-  return {'run': jit_load(path)} | {k:json.loads(v) for k,v in metadata.items() if k != 'jit'}
+  jits = jit_load(path)
+  return (jits if isinstance(jits, dict) else {'run': jits}) | {k:json.loads(v) for k,v in metadata.items() if k != 'jit'}
 
 @Context(OPENPILOT_HACKS=1, **{'AMD': {'TC_OPT': 2, 'TC_MIN_GLOBALS': 32}}.get(Device.DEFAULT, {}))
 def benchmark(fxn:Callable, cb=None, **kwargs):
