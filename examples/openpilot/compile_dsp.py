@@ -7,7 +7,7 @@ import argparse, base64, pickle, time
 import numpy as np
 from tinygrad import Tensor, Device, TinyJit, Context
 from extra.hexagon.models import BigDriving, DriverMonitoring
-from examples.openpilot.helpers import allocate_inputs, save_artifact, load_artifact
+from examples.openpilot.helpers import allocate_inputs, save_artifact, load_artifact, make_retargetable, retarget
 
 # flat input and output buffers, as the DSP programs read them
 SPECS = {
@@ -25,7 +25,7 @@ def _frame_values(kind:str, input_specs:dict, seed:int) -> dict[str, np.ndarray]
     values["cam"][5432:5444] = np.frombuffer((r.standard_normal(3) * 0.1).astype(np.float32).tobytes(), np.uint8)
   return values
 
-def compile_dsp(kind:str, weights:str, output:str, benchmark_runs:int=20) -> None:
+def compile_dsp(kind:str, weights:str, output:str, benchmark_runs:int=20, retargetable:bool=False) -> None:
   device = Device.DEFAULT
   model = BigDriving(weights, device) if kind == "big" else DriverMonitoring(weights, device)
   input_shapes, output_shapes = SPECS[kind]
@@ -69,6 +69,9 @@ def compile_dsp(kind:str, weights:str, output:str, benchmark_runs:int=20) -> Non
     if "prepare_next" in jits: jits["prepare_next"]()
   if "reset" in jits: jits["reset"]()
 
+  if retargetable:
+    for j in jits.values(): make_retargetable(j)
+
   slices = {k: slice(*v) for k, v in model.meta["output_slices"].items()}
   metadata = {"metadata": {"output_slices": base64.b64encode(pickle.dumps(slices)).decode()}, "input_shapes": {k: v[0] for k, v in input_shapes.items()},
               "output_shapes": {k: v[0] for k, v in output_shapes.items()}}
@@ -76,6 +79,8 @@ def compile_dsp(kind:str, weights:str, output:str, benchmark_runs:int=20) -> Non
 
   # test saved jit
   loaded = load_artifact(output)
+  if retargetable:
+    for k in jits: retarget(loaded[k])
   loaded_inputs, loaded_outputs = allocate_inputs(loaded["input_specs"]), allocate_inputs(loaded["output_specs"])
   got = sequence({k: loaded[k] for k in jits}, loaded["input_specs"], loaded_inputs, loaded_outputs)
   for e, g in zip(expected, got): np.testing.assert_array_equal(e, g)
@@ -87,5 +92,6 @@ if __name__ == "__main__":
   parser.add_argument("weights", help="big.safetensors or monitoring.safetensors")
   parser.add_argument("output", help="output .safetensors")
   parser.add_argument("--benchmark-runs", type=int, default=20)
+  parser.add_argument("--retargetable", action="store_true", help="output retargetable jit (requires recompilation of host kernels when loading)")
   args = parser.parse_args()
-  with Context(DEV="DSP"): compile_dsp(args.kind, args.weights, args.output, args.benchmark_runs)
+  with Context(DEV="DSP"): compile_dsp(args.kind, args.weights, args.output, args.benchmark_runs, args.retargetable)

@@ -225,7 +225,9 @@ class TestHexagonHardware(unittest.TestCase):
     import tempfile
     from examples.openpilot.compile_dsp import compile_dsp
     with tempfile.TemporaryDirectory() as td:
-      with Context(DEV="DSP"): compile_dsp("monitoring", str(weights), os.path.join(td, "monitoring_tinygrad.safetensors"), benchmark_runs=1)
+      with Context(DEV="DSP"):
+        compile_dsp("monitoring", str(weights), os.path.join(td, "monitoring_tinygrad.safetensors"), benchmark_runs=1)
+        compile_dsp("monitoring", str(weights), os.path.join(td, "monitoring_rt.safetensors"), benchmark_runs=1, retargetable=True)
 
   def test_mixed_tinyjit_multi_hvx(self):
     from extra.hexagon import dsp_kernel
